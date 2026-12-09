@@ -1,5 +1,6 @@
 #include <furi.h>
 #include <furi_hal.h>
+#include <esp_partition.h>
 #include <applications.h>
 #include <assets_icons.h>
 #include <desktop/desktop.h>
@@ -504,6 +505,14 @@ static void momentum_settings_list_enter(void* context, uint32_t index) {
                     NULL,
                 false);
             view_dispatcher_switch_to_view(app->view_dispatcher, MomentumSettingsViewIntro);
+        } else if(index == 4U) {
+            const esp_partition_t* otadata = esp_partition_find_first(
+                ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL);
+            if(otadata) {
+                esp_partition_erase_range(otadata, 0, otadata->size);
+            }
+            momentum_settings_save();
+            furi_hal_power_reset();
         } else if(index == 1U) {
             text_input_set_header_text(app->text_input, "Device Name (empty = default)");
             text_input_set_result_callback(
@@ -1588,6 +1597,20 @@ static void momentum_settings_show_page(
         variable_item_list_add(app->variable_item_list, "Dolphin", 1, NULL, app);
 
         variable_item_list_add(app->variable_item_list, "Show Momentum Intro", 1, NULL, app);
+        /* M5Launcher boots installed apps by pointing otadata at their OTA
+         * partition. Erasing otadata makes the ESP-IDF bootloader fall back to
+         * the Launcher's own app0 (subtype test) on the next reset. On a
+         * non-Launcher layout there is no otadata partition and this is just a
+         * normal reboot. */
+        variable_item_list_add(
+            app->variable_item_list,
+            esp_partition_find_first(
+                ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL) ?
+                "Reboot to Launcher" :
+                "Reboot",
+            1,
+            NULL,
+            app);
     } else if(page == MomentumSettingsPageScreen) {
         variable_item_list_set_header(app->variable_item_list, "Screen");
 
