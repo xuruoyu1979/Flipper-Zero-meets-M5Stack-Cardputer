@@ -36,6 +36,16 @@ to get updates
 
 > Build target `m5stack_cardputer` is supported by both build scripts.
 
+### M5Stack Cap CC1101 & NFC (U219)
+
+The official [Cap CC1101 & NFC](https://docs.m5stack.com/en/cap/Cap_CC1101) is
+auto-detected on the ADV: the CC1101 half is probed on `CSN=G5 / GDO0=G15`
+with `RF_SW0=G13` and band switching through the chip's own `GDO2`, and the
+ST25R3916 NFC front-end is reached on SPI3 (`CS=G6`, `IRQ=G4`). MIFARE Classic,
+Type 2 and UID reading work; card emulation does not. The cap shares G6/G4
+with the nRF24 header, so nRF24 cannot be used at the same time. Details:
+[docs/Cap-CC1101-U219.md](docs/Cap-CC1101-U219.md).
+
 
 ![M5Stack Cardputer Side](docs/img/pic2.png)
 

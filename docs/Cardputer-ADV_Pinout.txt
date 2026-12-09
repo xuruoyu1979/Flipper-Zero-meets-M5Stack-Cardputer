@@ -24,13 +24,23 @@ INT    GPIO11
 Addr   0x34
 
 === SubGHz — CC1101 (SPI3, shared w/ SD via CS-mux) ===
-SCK    GPIO40
-MISO   GPIO39
-MOSI   GPIO14
-CSN    GPIO13
-GDO0   GPIO5
-GDO2   n/a
-SW1/SW0 n/a
+Two pinouts are supported; furi_hal_subghz_probe_auto() probes the legacy
+wiring first and then the M5Stack Cap CC1101 & NFC (U219) wiring:
+
+  legacy / generic EXT module        U219 Cap (official M5 module)
+  SCK     GPIO40                     GPIO40
+  MISO    GPIO39                     GPIO39
+  MOSI    GPIO14                     GPIO14
+  CSN     GPIO13                     GPIO5
+  GDO0    GPIO5                      GPIO15
+  GDO2    n/a                        drives RF_SW1 (IOCFG2 0x2F/0x6F)
+  SW0     n/a                        GPIO13
+  SW1     n/a                        via CC1101 GDO2
+
+U219 band switch (RF_SW0 = GPIO13, RF_SW1 = GDO2):
+  SW0=0, SW1=1 -> 315 MHz
+  SW0=1, SW1=0 -> 433 MHz
+  SW0=1, SW1=1 -> 868/915 MHz
 
 === NRF24L01 (SPI3, shared bus) ===
 SCK    GPIO40
@@ -38,6 +48,10 @@ MISO   GPIO39
 MOSI   GPIO14
 CSN    GPIO6
 CE     GPIO4
+NOTE: G6/G4 are the same pins the U219 Cap uses for ST25R3916 CS/IRQ (and the
+Cap LoRa uses for SX1262 BUSY/DIO1). CE is parked as a pulled-down input at
+boot instead of being driven low, so the cap's push-pull outputs are not
+shorted. nRF24 and the U219 cap cannot be used at the same time.
 
 === Audio — ES8311 Codec (I2S + I2C_NUM_0) ===
 I2S SCLK/BCLK  GPIO41
@@ -61,12 +75,25 @@ RX     GPIO1   *** CONFLICTS with Qwiic/Grove SCL (GPIO1) — see note below ***
 SDA    GPIO2
 SCL    GPIO1   *** CONFLICTS with IR RX (GPIO1) — see note below ***
 
-=== NFC — WS1850S / PN532 via Grove (I2C_NUM_1) ===
-SCL    = Qwiic SCL (GPIO1)
-SDA    = Qwiic SDA (GPIO2)
-IRQ    n/a
-RST    n/a
-Addr   0x28
+=== NFC — three supported front-ends ===
+1) M5Stack Cap CC1101 & NFC (U219): ST25R3916 on SPI3
+   CS     GPIO6
+   IRQ    GPIO4
+   SCK    GPIO40
+   MISO   GPIO39
+   MOSI   GPIO14
+   (the CC1101 half of the cap sits on the same bus, CS=GPIO5)
+   Wiring: selected automatically at boot by furi_hal_nfc_init().
+
+2) WS1850S / PN532 via Grove (I2C_NUM_1)
+   SCL    = Qwiic SCL (GPIO1)
+   SDA    = Qwiic SDA (GPIO2)
+   IRQ    n/a
+   RST    n/a
+   Addr   0x28
+
+3) M5Stack NFC Unit (U216) / ST25R3916 via Grove I2C
+   Addr   0x50
 
 === RGB LED — WS2812 ===
 DATA   GPIO21
