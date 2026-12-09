@@ -174,6 +174,12 @@
 #define BOARD_PIN_NRF24_MOSI    14
 #define BOARD_PIN_NRF24_CSN     6
 #define BOARD_PIN_NRF24_CE      4
+/* G6/G4 are shared with the M5Stack Cap CC1101 (U219): G6 is the ST25R3916
+ * chip select and G4 its IRQ output. The Cap LoRa uses the same two pins as
+ * SX1262 BUSY/DIO1. Driving CE low as an output at boot would short the
+ * front-end's push-pull IRQ, so furi_hal_init_early parks CE as a pulled-down
+ * input instead. A real nRF24 module still sees CE low (standby). */
+#define BOARD_NRF24_CE_SHARED_WITH_NFC 1
 
 /* ---- Power Enable — NOT PRESENT ---- */
 #define BOARD_PIN_PWR_EN        UINT16_MAX
