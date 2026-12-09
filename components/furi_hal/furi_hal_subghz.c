@@ -962,21 +962,25 @@ void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
     if(furi_hal_subghz_lora_backend()) return;
 
     if(subghz_u219_cap) {
-        /* M5Stack U219 Cap RF switch: RF_SW0=GPIO13, RF_SW1=CC1101 GDO2 (IOCFG2)
-         * SW0=0, GDO2=0 (0x2F) -> 315 MHz
-         * SW0=0, GDO2=1 (0x6F) -> 433 MHz
-         * SW0=1, GDO2=1 (0x6F) -> 868/915 MHz */
+        /* M5Stack U219 Cap RF switch: RF_SW0=GPIO13, RF_SW1=CC1101 GDO2 (IOCFG2).
+         * Truth table from the M5 docs and the official Arduino example (the
+         * schematic carries the same table):
+         *   SW0=0, SW1=1 -> 315 MHz
+         *   SW0=1, SW1=0 -> 433 MHz
+         *   SW0=1, SW1=1 -> 868/915 MHz
+         * GDO2 is driven low by IOCFG2=0x2F (CC1101IocfgHW) and high by the
+         * inverted 0x6F variant, which is how SW1 is controlled. */
         static const GpioPin u219_sw0 = {.port = NULL, .pin = 13};
         bool sw0_level = false;
         uint8_t iocfg2 = CC1101IocfgHW;
         switch(path) {
         case FuriHalSubGhzPath315:
             sw0_level = false;
-            iocfg2 = CC1101IocfgHW;
+            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV;
             break;
         case FuriHalSubGhzPath433:
-            sw0_level = false;
-            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV;
+            sw0_level = true;
+            iocfg2 = CC1101IocfgHW;
             break;
         case FuriHalSubGhzPath868:
             sw0_level = true;
