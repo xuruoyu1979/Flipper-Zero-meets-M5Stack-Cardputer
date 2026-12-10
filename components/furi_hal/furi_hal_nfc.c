@@ -1732,10 +1732,181 @@ static FuriHalNfcEvent pn532_type4_ndef_emulate(void) {
     }
 }
 
+
+/* ──────────── ST25R3916 passive target (card emulation) ──────────────────── */
+/* The U219 cap's ST25R3916 can answer REQA/WUPA and run the ISO14443A-3
+ * anticollision by itself ("automatic SDD"): the ATQA/UID/SAK are loaded into
+ * the passive-target memory once, then the chip replies to the reader without
+ * host involvement. Level-3 frames (MIFARE READ/WRITE/AUTH) still arrive as
+ * RXE interrupts and are answered through furi_hal_nfc_listener_tx().
+ * Register values follow the upstream Flipper ISO14443A listener. */
+
+#define ST25R_REG_AUX            0x0A
+#define ST25R_CMD_STOP           0xC2
+#define ST25R_CMD_TX_WITH_CRC    0xC4
+#define ST25R_CMD_GOTO_SENSE     0xCD
+#define ST25R_CMD_CLEAR_FIFO     0xDB
+#define ST25R_PT_A_CONFIG_LOAD   0xA0
+
+#define ST25R_IRQ_RXE       0x00000010u
+#define ST25R_IRQ_TXE       0x00000008u
+#define ST25R_IRQ_COL       0x00000004u
+#define ST25R_IRQ_NRE       0x00004000u
+#define ST25R_IRQ_PAR       0x00400000u
+#define ST25R_IRQ_CRC       0x00800000u
+#define ST25R_IRQ_ERR1      0x00100000u
+#define ST25R_IRQ_ERR2      0x00200000u
+#define ST25R_IRQ_RXE_PTA   0x10000000u
+#define ST25R_IRQ_WU_A      0x01000000u
+#define ST25R_IRQ_WU_A_X    0x02000000u
+
+static uint32_t st25r_irq_read(void) {
+    uint8_t b[4] = {0, 0, 0, 0};
+    for(int i = 0; i < 4; i++) st25r_read_reg(ST25R_REG_MAIN_INT + i, &b[i]);
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
+           ((uint32_t)b[3] << 24);
+}
+
+static void st25r_irq_mask(uint32_t disabled) {
+    for(int i = 0; i < 4; i++)
+        st25r_write_reg(ST25R_REG_MASK_MAIN_INT + i, (uint8_t)(disabled >> (8 * i)));
+}
+
+/* Space-B registers (correlator config) need the SPACE_B_ACCESS command first. */
+static void st25r_write_spaceb(uint8_t reg, uint8_t val) {
+    uint8_t buf[3] = {0xFB, (uint8_t)(reg & 0x3F), val};
+    furi_hal_spi_acquire(&st25r_spi_handle);
+    furi_hal_spi_bus_tx(&st25r_spi_handle, buf, sizeof(buf), 100);
+    furi_hal_spi_release(&st25r_spi_handle);
+}
+
+static void st25r_pta_write(const uint8_t* values) {
+    uint8_t buf[16];
+    buf[0] = ST25R_PT_A_CONFIG_LOAD;
+    memcpy(&buf[1], values, 15);
+    furi_hal_spi_acquire(&st25r_spi_handle);
+    furi_hal_spi_bus_tx(&st25r_spi_handle, buf, sizeof(buf), 100);
+    furi_hal_spi_release(&st25r_spi_handle);
+}
+
+static void st25r_listener_enter(void) {
+    st25r_cmd(0xC1);                              /* SET_DEFAULT */
+    furi_delay_ms(5);
+    st25r_write_reg(ST25R_REG_IO_CONF2, 0x80);    /* 3.3 V supply */
+    st25r_write_reg(ST25R_REG_OP_CTRL, 0xC3);     /* en | rx_en | efd auto */
+    st25r_write_reg(ST25R_REG_MODE, 0x88);        /* target | ISO14443A 106k */
+    st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
+    st25r_write_reg(0x09, 0x5C);                  /* PASSIVE_TARGET: fdel + ac_ap2p */
+    st25r_write_reg(0x0F, 0x02);                  /* MASK_RX_TIMER */
+    st25r_write_reg(ST25R_REG_ISO14443A_NFC, 0x00);
+    st25r_write_reg(ST25R_REG_RX_CONF1, 0x08);   /* 1st stage zero 600 kHz */
+    st25r_write_reg(ST25R_REG_RX_CONF2, 0x2D);   /* AGC 6:3, dynamic squelch */
+    st25r_write_reg(0x0D, 0x00);                 /* RX_CONF3: full gain */
+    st25r_write_reg(0x0E, 0x00);                 /* RX_CONF4: no gain reduction */
+    st25r_write_spaceb(0x0C, 0x51);              /* CORR_CONF1: s0|s4|s6 */
+    st25r_write_spaceb(0x0D, 0x00);              /* CORR_CONF2 */
+    st25r_cmd(ST25R_CMD_STOP);
+    (void)st25r_irq_read();                       /* clear pending */
+    st25r_irq_mask(~(uint32_t)(
+        ST25R_IRQ_RXE | ST25R_IRQ_TXE | ST25R_IRQ_COL | ST25R_IRQ_NRE | ST25R_IRQ_PAR |
+        ST25R_IRQ_CRC | ST25R_IRQ_ERR1 | ST25R_IRQ_ERR2 | ST25R_IRQ_RXE_PTA |
+        ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X));
+    st25r_cmd(ST25R_CMD_GOTO_SENSE);
+    FURI_LOG_I(TAG, "LE enter");
+}
+
+
+static void st25r_listener_load_pta(void) {
+    st25r_write_reg(ST25R_REG_AUX, (listener_uid_len == 4) ? 0x00 : 0x10);
+    uint8_t pt[15] = {0};
+    size_t n = listener_uid_len > 7 ? 7 : listener_uid_len;
+    memcpy(pt, listener_uid, n);
+    pt[10] = listener_atqa[0];
+    pt[11] = listener_atqa[1];
+    pt[12] = listener_sak & ~0x04;
+    pt[13] = listener_sak & ~0x04;
+    pt[14] = listener_sak & ~0x04;
+    FURI_LOG_I(
+        TAG,
+        "LE want len=%u atqa=%02X%02X sak=%02X uid=%02X%02X%02X%02X",
+        (unsigned)listener_uid_len,
+        listener_atqa[0],
+        listener_atqa[1],
+        listener_sak,
+        listener_uid[0],
+        listener_uid[1],
+        listener_uid[2],
+        listener_uid[3]);
+
+    st25r_pta_write(pt);
+}
+
+static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
+    if(!listener_activated) {
+        st25r_listener_enter();
+        st25r_listener_load_pta();
+        listener_activated = true;
+    }
+
+    const bool forever = (timeout_ms == FURI_HAL_NFC_EVENT_WAIT_FOREVER);
+    uint32_t waited = 0;
+    for(;;) {
+        if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
+
+        uint32_t irq = st25r_irq_read();          /* read clears the bits */
+        {
+            static uint8_t diag_irq = 0;
+            if(irq && diag_irq < 12) {
+                diag_irq++;
+                FURI_LOG_I(TAG, "LE irq=%08X", (unsigned)irq);
+            }
+        }
+        if(irq & (ST25R_IRQ_RXE | ST25R_IRQ_RXE_PTA)) {
+            uint8_t fs1 = 0, fs2 = 0;
+            st25r_read_reg(ST25R_REG_FIFO_STAT1, &fs1);
+            st25r_read_reg(ST25R_REG_FIFO_STAT2, &fs2);
+            size_t bytes = (size_t)fs1 | ((size_t)(fs2 >> 6) << 8);
+            if(bytes > sizeof(listener_rx_buf)) bytes = sizeof(listener_rx_buf);
+            if(bytes > 0) st25r_read_fifo(listener_rx_buf, bytes);
+            listener_rx_len = bytes;
+            {
+                uint8_t tst = 0;
+                st25r_read_reg(0x21, &tst); /* PASSIVE_TARGET_STATUS */
+                static uint8_t diag_rx = 0;
+                if(diag_rx < 12) {
+                    diag_rx++;
+                    FURI_LOG_I(
+                        TAG,
+                        "LE rx n=%u %02X%02X%02X%02X tst=%02X",
+                        (unsigned)bytes,
+                        bytes > 0 ? listener_rx_buf[0] : 0,
+                        bytes > 1 ? listener_rx_buf[1] : 0,
+                        bytes > 2 ? listener_rx_buf[2] : 0,
+                        bytes > 3 ? listener_rx_buf[3] : 0,
+                        tst);
+                }
+            }
+            return FuriHalNfcEventRxEnd;
+        }
+        if(irq & ST25R_IRQ_NRE) return FuriHalNfcEventTimeout;
+        if(irq & (ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X)) return FuriHalNfcEventListenerActive;
+
+        if(!forever) {
+            if(waited >= timeout_ms) return FuriHalNfcEventTimeout;
+            waited++;
+        }
+        furi_delay_ms(1);
+    }
+}
+
 FuriHalNfcEvent furi_hal_nfc_listener_wait_event(uint32_t timeout_ms) {
     if(!nfc_hal_ready) return FuriHalNfcEventTimeout;
 
     if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
+
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        return st25r_listener_wait(timeout_ms);
+    }
 
     /* Type-4 NDEF emulation path (Bruce-style) — bypasses the raw type-A
      * listener entirely when an NDEF message has been armed. */
@@ -2359,6 +2530,23 @@ FuriHalNfcError furi_hal_nfc_poller_rx(uint8_t* rx_data, size_t rx_data_size, si
 FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits) {
     if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
 
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        size_t tx_bytes = (tx_bits + 7) / 8;
+        st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+        st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)((tx_bits / 8) >> 5));
+        st25r_write_reg(
+            ST25R_REG_NUM_TX2, (uint8_t)((((tx_bits / 8) & 0x1F) << 3) | (tx_bits % 8)));
+        if(tx_bytes > 0 && !st25r_write_fifo(tx_data, tx_bytes)) {
+            return FuriHalNfcErrorCommunication;
+        }
+        st25r_cmd(ST25R_CMD_TX_WITH_CRC);
+        for(int i = 0; i < 20; i++) {
+            if(st25r_irq_read() & ST25R_IRQ_TXE) return FuriHalNfcErrorNone;
+            furi_delay_ms(1);
+        }
+        return FuriHalNfcErrorCommunicationTimeout;
+    }
+
     size_t tx_bytes = (tx_bits + 7) / 8;
     /* The iso14443_3a listener appends CRC-A to standard frames, but the PN532
      * adds its own CRC in type-A target mode (same as InDataExchange on the
@@ -2409,6 +2597,12 @@ FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, 
 }
 
 FuriHalNfcError furi_hal_nfc_listener_sleep(void) {
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_cmd(0xCE); /* GOTO_SLEEP */
+        listener_activated = false;
+        listener_rx_len = 0;
+        return FuriHalNfcErrorNone;
+    }
     /* Re-enter idle state so next listener_wait_event re-runs TgInitAsTarget */
     listener_activated = false;
     listener_rx_len = 0;
@@ -2416,6 +2610,12 @@ FuriHalNfcError furi_hal_nfc_listener_sleep(void) {
 }
 
 FuriHalNfcError furi_hal_nfc_listener_idle(void) {
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_cmd(ST25R_CMD_GOTO_SENSE);
+        listener_activated = false;
+        listener_rx_len = 0;
+        return FuriHalNfcErrorNone;
+    }
     /* Re-enter idle state so next listener_wait_event re-runs TgInitAsTarget */
     listener_activated = false;
     listener_rx_len = 0;
@@ -2423,6 +2623,10 @@ FuriHalNfcError furi_hal_nfc_listener_idle(void) {
 }
 
 FuriHalNfcError furi_hal_nfc_listener_enable_rx(void) {
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_cmd(ST25R_CMD_GOTO_SENSE);
+        listener_rx_len = 0;
+    }
     return FuriHalNfcErrorNone;
 }
 
