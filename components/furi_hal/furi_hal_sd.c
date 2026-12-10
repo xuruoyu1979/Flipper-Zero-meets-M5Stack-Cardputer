@@ -45,7 +45,7 @@ static const char* TAG = "FuriHalSd";
 #  define SD_SPI_HOST    SPI2_HOST
 #  define SD_SEPARATE_BUS 0
 #endif
-#define SD_MAX_FREQ    (20 * 1000) /* 20 MHz — conservative for shared bus */
+#define SD_MAX_FREQ    (10 * 1000) /* 10 MHz — 20 MHz was flaky on 32 GB SDHC */
 #define SD_BOUNCE_SECTORS 8 /* 4 KiB persistent DMA bounce buffer */
 
 static sdmmc_card_t* sd_card = NULL;

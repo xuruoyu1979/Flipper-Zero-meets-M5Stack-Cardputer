@@ -1067,9 +1067,19 @@ int32_t storage_srv(void* p) {
     storage->pubsub = furi_pubsub_alloc();
     storage->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
 
-    /* Try to mount SD card */
+    /* Try to mount SD card. The card needs a moment after power-up before it
+     * answers CMD0/CMD8, and this service starts very early; a single attempt
+     * leaves the whole session without SD ("no database found"). Retry. */
     ESP_LOGI(TAG, "Attempting SD card mount...");
-    if(furi_hal_sd_mount()) {
+    bool sd_mount_ok = false;
+    for(int attempt = 0; attempt < 6 && !sd_mount_ok; attempt++) {
+        if(attempt > 0) {
+            ESP_LOGW(TAG, "SD mount retry %d/5", attempt);
+            furi_delay_ms(250);
+        }
+        sd_mount_ok = furi_hal_sd_mount();
+    }
+    if(sd_mount_ok) {
         storage->sd_mounted = true;
         ESP_LOGI(TAG, "SD card mounted successfully");
 

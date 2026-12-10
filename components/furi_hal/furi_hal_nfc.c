@@ -631,6 +631,17 @@ static FuriHalNfcError st25r_transceive(
     uint8_t dummy = 0;
     pn532_rx_bits = 0;
 
+    {
+        static uint8_t diag_enter = 0;
+        if(diag_enter < 8) {
+            diag_enter++;
+            fw_diag_log(
+                "ST tx enter bits=%u sf=%d",
+                (unsigned)tx_bits,
+                is_short_frame ? 1 : 0);
+        }
+    }
+
     st25r_cmd(ST25R_CMD_CLEAR_FIFO);
     st25r_read_reg(ST25R_REG_MAIN_INT, &dummy);
     st25r_read_reg(ST25R_REG_TMR_INT, &dummy);

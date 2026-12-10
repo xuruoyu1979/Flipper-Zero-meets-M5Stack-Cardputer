@@ -28,6 +28,7 @@ struct NfcPoller {
     NfcPollerList list;
     NfcPollerSessionState session_state;
     bool protocol_detected;
+    volatile bool detect_done;
 
     NfcGenericCallbackEx callback;
     void* context;
@@ -244,6 +245,7 @@ static NfcCommand nfc_poller_detect_head_callback(NfcEvent event, void* context)
         }
     }
 
+    instance->detect_done = true;
     return command;
 }
 
@@ -261,7 +263,16 @@ bool nfc_poller_detect(NfcPoller* instance) {
         iter->poller_api->set_callback(iter->poller, nfc_poller_detect_tail_callback, instance);
     }
 
+    /* nfc_start() only schedules the worker thread, while nfc_stop() sets a
+     * flag that preempts the state machine. Called back to back they tear the
+     * worker down before the Ready callback reaches the protocol detect() --
+     * the symptom is "field on, zero frames sent, Scanning forever". Wait for
+     * the callback, bounded in case the worker never starts. */
+    instance->detect_done = false;
     nfc_start(instance->nfc, nfc_poller_detect_head_callback, instance);
+    for(size_t wait = 0; wait < 500 && !instance->detect_done; ++wait) {
+        furi_delay_ms(1);
+    }
     nfc_stop(instance->nfc);
 
     if(tail_poller != instance->list.head) {

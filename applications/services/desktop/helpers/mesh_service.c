@@ -1,4 +1,5 @@
 #include "mesh_service.h"
+#include <esp_idf_version.h>
 
 #include <furi.h>
 #include <furi_hal.h>
@@ -184,8 +185,18 @@ static bool mesh_enqueue(const uint8_t mac[MESH_MAC_LEN], const uint8_t* data, u
 
 /* ─────── ESP-NOW callbacks (run in WiFi-internal task context) ─────── */
 
-static void on_send_cb(const uint8_t* mac, esp_now_send_status_t status) {
+static void on_send_cb(
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+    const esp_now_send_info_t* info,
+#else
+    const uint8_t* mac,
+#endif
+    esp_now_send_status_t status) {
+#if defined(ESP_IDF_VERSION) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+    (void)info;
+#else
     (void)mac;
+#endif
     if(status != ESP_NOW_SEND_SUCCESS) {
         FURI_LOG_D(TAG, "send fail");
     }
