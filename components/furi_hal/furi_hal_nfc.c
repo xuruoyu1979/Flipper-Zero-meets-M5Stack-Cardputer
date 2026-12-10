@@ -1743,9 +1743,8 @@ static FuriHalNfcEvent pn532_type4_ndef_emulate(void) {
 
 #define ST25R_REG_AUX            0x0A
 #define ST25R_CMD_STOP           0xC2
-#define ST25R_CMD_TX_WITH_CRC    0xC4
-#define ST25R_CMD_GOTO_SENSE     0xCD
 #define ST25R_CMD_CLEAR_FIFO     0xDB
+#define ST25R_CMD_GOTO_SENSE     0xCD
 #define ST25R_PT_A_CONFIG_LOAD   0xA0
 
 #define ST25R_IRQ_RXE       0x00000010u
@@ -2549,7 +2548,7 @@ FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits)
         if(tx_bytes > 0 && !st25r_write_fifo(tx_data, tx_bytes)) {
             return FuriHalNfcErrorCommunication;
         }
-        st25r_cmd(ST25R_CMD_TX_WITH_CRC);
+        st25r_cmd(ST25R_CMD_TX_NO_CRC);
         for(int i = 0; i < 20; i++) {
             if(st25r_irq_read() & ST25R_IRQ_TXE) return FuriHalNfcErrorNone;
             furi_delay_ms(1);
