@@ -1861,7 +1861,17 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                 FURI_LOG_I(TAG, "LE irq=%08X", (unsigned)irq);
             }
         }
-        if(irq & (ST25R_IRQ_RXE | ST25R_IRQ_RXE_PTA)) {
+        if(irq & ST25R_IRQ_RXE_PTA) {
+            /* The chip answered this frame by itself (REQA/WUPA and the
+             * anticollision SELs). Delivering it to the app would make the
+             * host transmit a second answer on top of the automatic one. */
+            static uint8_t diag_pta = 0;
+            if(diag_pta < 8) {
+                diag_pta++;
+                FURI_LOG_I(TAG, "LE auto-answer");
+            }
+        }
+        if(irq & ST25R_IRQ_RXE) {
             uint8_t fs1 = 0, fs2 = 0;
             st25r_read_reg(ST25R_REG_FIFO_STAT1, &fs1);
             st25r_read_reg(ST25R_REG_FIFO_STAT2, &fs2);
