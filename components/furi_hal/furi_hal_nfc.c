@@ -2022,6 +2022,13 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
             }
             listener_rx_len = out;
 
+            if(out == 0) {
+                /* Empty or fully garbled frame. Handing a zero-length buffer to
+                 * the protocol layer makes bit_buffer_get_byte(buf, 0) assert,
+                 * which panics the firmware. Swallow it and keep listening. */
+                continue;
+            }
+
             listener_rx_count++;
             if(out >= 2 && (listener_rx_buf[0] == 0x60 || listener_rx_buf[0] == 0x61)) {
                 listener_auth_count++;
