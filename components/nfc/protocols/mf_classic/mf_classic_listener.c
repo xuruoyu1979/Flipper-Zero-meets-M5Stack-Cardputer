@@ -195,9 +195,8 @@ static MfClassicListenerCommand
         if(ar_num != crypto1_prng_successor(nt_num, 64)) {
             /* Authentication failed, so the timing window is already gone -
              * logging here costs nothing. Keep it short and rate limited. */
-            static uint8_t diag_auth2 = 0;
-            if(diag_auth2 < 6) {
-                diag_auth2++;
+            {
+                {
                 const uint8_t* ct = bit_buffer_get_data(buff);
                 const uint8_t* pt = bit_buffer_get_data(instance->rx_plain_buffer);
                 const uint8_t* par = bit_buffer_get_parity(buff);
@@ -242,6 +241,7 @@ static MfClassicListenerCommand
                     (int)(ar_ntf == exp_ar),
                     (int)(ar_p == exp_ar),
                     (int)(ar_pf == exp_ar));
+                }
             }
             command = MfClassicListenerCommandSleep;
             break;
