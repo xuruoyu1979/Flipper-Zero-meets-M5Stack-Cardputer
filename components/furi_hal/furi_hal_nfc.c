@@ -1977,6 +1977,7 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
     const bool forever = (timeout_ms == FURI_HAL_NFC_EVENT_WAIT_FOREVER);
     uint64_t waited_us = 0;
     uint32_t quiet_polls = 0;
+    TickType_t last_yield = xTaskGetTickCount();
     for(;;) {
         if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
 
@@ -2095,7 +2096,14 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
         } else {
             quiet_polls++;
         }
-        if(quiet_polls > 40000) {
+
+        /* Yield by wall-clock time, not by iteration count: each poll also
+         * does an SPI read, so "count > N" is not a predictable delay and a
+         * large N tripped the 5 s task watchdog. During an active exchange the
+         * IRQs keep quiet_polls at 0 and the loop stays at 25 us. */
+        if(quiet_polls > 2000 &&
+           (xTaskGetTickCount() - last_yield) >= pdMS_TO_TICKS(500)) {
+            last_yield = xTaskGetTickCount();
             quiet_polls = 0;
             furi_delay_ms(1);
         } else {
