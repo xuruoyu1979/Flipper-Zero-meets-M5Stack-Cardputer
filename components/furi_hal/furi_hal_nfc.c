@@ -580,18 +580,9 @@ static bool st25r_write_reg(uint8_t reg, uint8_t val) {
  * the host has to supply and decrypt them (the app already does this through
  * bit_buffer_write_bytes_with_parity).
  * antcl is required for bit-oriented anticollision (SDD) frames. */
-static uint8_t st25r_iso14443a_mode_cache = 0xFF;
-
 static bool st25r_set_iso14443a_mode(uint8_t mode) {
     if(nfc_backend != NfcBackendSt25r3916Spi && nfc_backend != NfcBackendSt25r3916I2c) return false;
-    /* Every SPI transaction in the listener answer path costs tens of
-     * microseconds, and the ISO14443A mode is usually written back to 0 right
-     * before a transmission. Skip it when the chip already has that value. */
-    if(mode != st25r_iso14443a_mode_cache) {
-        if(!st25r_write_reg(ST25R_REG_ISO14443A_NFC, mode)) return false;
-        st25r_iso14443a_mode_cache = mode;
-    }
-    return true;
+    return st25r_write_reg(ST25R_REG_ISO14443A_NFC, mode);
 }
 
 static bool st25r_cmd(uint8_t cmd) {
@@ -639,7 +630,6 @@ static bool st25r_read_fifo(uint8_t* data, size_t len) {
 }
 
 static void st25r_init(void) {
-    st25r_iso14443a_mode_cache = 0xFF;
     st25r_cmd(ST25R_CMD_SET_DEFAULT);
     furi_delay_ms(5);
     st25r_write_reg(ST25R_REG_IO_CONF2, 0x80); /* 3.3V supply */
@@ -1840,7 +1830,6 @@ static void st25r_pta_write(const uint8_t* values) {
 }
 
 static void st25r_listener_enter(void) {
-    st25r_iso14443a_mode_cache = 0xFF;
     listener_crypto_rx = false;
     listener_auth_pending = false;
     listener_rx_count = 0;
@@ -2335,10 +2324,6 @@ void furi_hal_nfc_timer_fwt_stop(void) {
 
 void furi_hal_nfc_timer_block_tx_start(uint32_t time_fc) {
     if(!block_tx_timer) return;
-    /* In the ST25R listener the frame is already several hundred microseconds
-     * old by the time the stack asks for the guard delay - it would only push
-     * the answer further outside the FDT. */
-    if(listener_activated) return;
     uint64_t us = ((uint64_t)time_fc * 1000ULL) / 13560ULL;
     if(us < 10) us = 10;
     block_tx_running = true;
