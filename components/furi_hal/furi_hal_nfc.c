@@ -191,7 +191,7 @@ static bool listener_activated = false;    /* PN532 target mode active (reader p
  * line. MIFARE Classic expects the card answer within the ISO14443-A FDT
  * (86.4 us), so logging a frame is enough to make authentication fail. Set
  * to 1 only when a failed exchange needs to be inspected. */
-#define NFC_LISTENER_DIAG 1
+#define NFC_LISTENER_DIAG 0
 
 /* Cheap per-session counters + last frame snapshot. These are updated with a
  * memcpy in the hot path and printed once when the listener goes idle. */
@@ -202,6 +202,11 @@ static uint8_t listener_last_rx[8];
 static uint8_t listener_last_rx_len = 0;
 static uint8_t listener_last_tx[8];
 static uint8_t listener_last_tx_len = 0;
+/* Round-trip measurement: how long after the reader's frame ends does our
+ * answer actually go out? The emulated card must start answering within the
+ * ISO14443-A FDT (86.4 us). */
+static int64_t listener_rx_us = 0;
+static int64_t listener_tx_us = 0;
 
 /* Set once the passive target has sent its first Crypto1 frame: from then on
  * the reader's frames carry an encrypted parity bit, so the chip must hand us
@@ -1950,13 +1955,16 @@ static void st25r_listener_trace_dump(const char* why) {
     if(listener_rx_count == 0 && listener_tx_count == 0) return;
     FURI_LOG_I(
         TAG,
-        "LE %s rx=%u auth=%u tx=%u rxn=%u txn=%u rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
+        "LE %s rx=%u auth=%u tx=%u rxn=%u txn=%u dt=%lldus rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
         why,
         (unsigned)listener_rx_count,
         (unsigned)listener_auth_count,
         (unsigned)listener_tx_count,
         (unsigned)listener_last_rx_len,
         (unsigned)listener_last_tx_len,
+        (long long)((listener_rx_us && listener_tx_us && listener_tx_us > listener_rx_us) ?
+                        (listener_tx_us - listener_rx_us) :
+                        0),
         listener_last_rx_len > 0 ? listener_last_rx[0] : 0,
         listener_last_rx_len > 1 ? listener_last_rx[1] : 0,
         listener_last_rx_len > 2 ? listener_last_rx[2] : 0,
@@ -2039,6 +2047,7 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                 listener_rx_parity_bits = 0;
             }
             listener_rx_len = out;
+            listener_rx_us = esp_timer_get_time();
 
             if(out == 0) {
                 /* Empty or fully garbled frame. Handing a zero-length buffer to
@@ -2756,6 +2765,7 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
         st25r_cmd(ST25R_CMD_TX_NO_CRC);
         for(int i = 0; i < 20; i++) {
             if(st25r_irq_read() & ST25R_IRQ_TXE) {
+                listener_tx_us = esp_timer_get_time();
                 listener_tx_count++;
                 listener_last_tx_len = (tx_bytes > sizeof(listener_last_tx)) ?
                                            sizeof(listener_last_tx) :
