@@ -172,7 +172,6 @@ static MfClassicListenerCommand
         /* The reader answers with {Nr_enc, Ar_enc}, 9 bits per byte (data +
          * encrypted parity). Decrypt over all nine bits; feeding only the data
          * bits desynchronises the keystream and the reader rejects At. */
-        Crypto1 crypto_snapshot = *instance->crypto;
         crypto1_decrypt_parity(instance->crypto, buff, instance->rx_plain_buffer);
         bit_buffer_write_bytes_mid(
             instance->rx_plain_buffer, instance->auth_context.nr.data, 0, sizeof(MfClassicNr));
@@ -229,20 +228,20 @@ static MfClassicListenerCommand
                 FURI_LOG_I(
                     TAG,
                     "AUTH2 miss ct=%02X%02X%02X%02X%02X%02X%02X%02X "
-                    "pt=%02X%02X%02X%02X%02X%02X%02X%02X ar=%08lX exp=%08lX "
-                    "k=%012llX nt=%08lX cuid=%08lX "
-                    "H[nc/nt][pf] %s%s %s%s",
+                    "pt=%02X%02X%02X%02X%02X%02X%02X%02X "
+                    "ar=%08lX exp=%08lX k=%08lX%04lX nt=%08lX cuid=%08lX H=%d%d%d%d",
                     ct[0], ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], ct[7],
                     pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7],
-                    ar_num,
-                    exp_ar,
-                    (unsigned long long)key_num,
-                    nt_num,
-                    iso14443_3a_get_cuid(instance->data->iso14443_3a_data),
-                    ar_nt == exp_ar ? "1" : "0",
-                    ar_ntf == exp_ar ? "1" : "0",
-                    ar_p == exp_ar ? "1" : "0",
-                    ar_pf == exp_ar ? "1" : "0");
+                    (unsigned long)ar_num,
+                    (unsigned long)exp_ar,
+                    (unsigned long)(key_num >> 32),
+                    (unsigned long)(key_num & 0xFFFFFFFFULL),
+                    (unsigned long)nt_num,
+                    (unsigned long)iso14443_3a_get_cuid(instance->data->iso14443_3a_data),
+                    (int)(ar_nt == exp_ar),
+                    (int)(ar_ntf == exp_ar),
+                    (int)(ar_p == exp_ar),
+                    (int)(ar_pf == exp_ar));
             }
             command = MfClassicListenerCommandSleep;
             break;
