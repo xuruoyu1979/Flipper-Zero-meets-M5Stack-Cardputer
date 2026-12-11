@@ -100,10 +100,22 @@ static NfcCommand nfc_scene_read_poller_callback_mf_classic(NfcGenericEvent even
         view_dispatcher_send_custom_event(instance->view_dispatcher, custom_event);
         command = NfcCommandStop;
     } else if(mfc_event->type == MfClassicPollerEventTypeCardLost) {
-        /* Card stopped answering mid-read (removed, shifted, or HALTed by a
-         * failed auth). The read scene previously ignored this event, so the
-         * worker re-activated forever and the popup never left. Report it. */
-        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        /* The card stopped answering mid-read: it was removed, shifted, or
+         * (most often here) HALTed after a failed authentication. If it was
+         * already detected we know UID/ATQA/SAK, so treat this as a partial
+         * read and go to the result screen - it says the keys were not
+         * recovered and still offers Save, instead of dropping the user at
+         * "Card lost" with nothing to keep. */
+        size_t uid_len = 0;
+        (void)nfc_device_get_uid(instance->nfc_device, &uid_len);
+        if(uid_len > 0) {
+            FURI_LOG_I(TAG, "Card lost after detection - saving UID only");
+            view_dispatcher_send_custom_event(
+                instance->view_dispatcher, NfcCustomEventPollerSuccess);
+        } else {
+            view_dispatcher_send_custom_event(
+                instance->view_dispatcher, NfcCustomEventCardLost);
+        }
         command = NfcCommandStop;
     }
 
