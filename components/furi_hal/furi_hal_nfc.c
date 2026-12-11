@@ -538,7 +538,7 @@ static FuriHalSpiBusHandle st25r_spi_handle = {
     .cs = &st25r_spi_cs,
     .device = NULL,
     .initialized = false,
-    .frequency_hz = 2 * 1000 * 1000,
+    .frequency_hz = 8 * 1000 * 1000,
     .mode = 1,
 };
 
@@ -578,9 +578,18 @@ static bool st25r_write_reg(uint8_t reg, uint8_t val) {
  * the host has to supply and decrypt them (the app already does this through
  * bit_buffer_write_bytes_with_parity).
  * antcl is required for bit-oriented anticollision (SDD) frames. */
+static uint8_t st25r_iso14443a_mode_cache = 0xFF;
+
 static bool st25r_set_iso14443a_mode(uint8_t mode) {
     if(nfc_backend != NfcBackendSt25r3916Spi && nfc_backend != NfcBackendSt25r3916I2c) return false;
-    return st25r_write_reg(ST25R_REG_ISO14443A_NFC, mode);
+    /* Every SPI transaction in the listener answer path costs tens of
+     * microseconds, and the ISO14443A mode is usually written back to 0 right
+     * before a transmission. Skip it when the chip already has that value. */
+    if(mode != st25r_iso14443a_mode_cache) {
+        if(!st25r_write_reg(ST25R_REG_ISO14443A_NFC, mode)) return false;
+        st25r_iso14443a_mode_cache = mode;
+    }
+    return true;
 }
 
 static bool st25r_cmd(uint8_t cmd) {
@@ -1828,6 +1837,7 @@ static void st25r_pta_write(const uint8_t* values) {
 }
 
 static void st25r_listener_enter(void) {
+    st25r_iso14443a_mode_cache = 0xFF;
     listener_crypto_rx = false;
     listener_auth_pending = false;
     listener_rx_count = 0;
@@ -2008,19 +2018,8 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
             /* The chip answered this frame by itself (REQA/WUPA and the
              * anticollision SELs). Delivering it to the app would make the
              * host transmit a second answer on top of the automatic one.
-             *
-             * Once the target has been selected, the automatic anticollision
-             * must be switched off - upstream does the same on ListenerActive.
-             * Left enabled, the chip keeps auto-answering the frames that
-             * follow the selection (AUTH), so the reader receives UID/SAK data
-             * instead of Nt and gives up. */
-            uint8_t pst = 0;
-            if(st25r_read_reg(ST25R_REG_PASSIVE_TARGET_STATUS, &pst) && (pst & 0x0F) >= 5) {
-                uint8_t ptc = 0;
-                if(st25r_read_reg(ST25R_REG_PASSIVE_TARGET, &ptc) && !(ptc & 0x01)) {
-                    st25r_write_reg(ST25R_REG_PASSIVE_TARGET, (uint8_t)(ptc | 0x01));
-                }
-            }
+             * Keep the automatic anticollision enabled: switching it off made
+             * the app receive REQA itself and answer nonsense. */
         }
         if(irq & ST25R_IRQ_RXE) {
             uint8_t fs1 = 0, fs2 = 0;
@@ -2333,6 +2332,10 @@ void furi_hal_nfc_timer_fwt_stop(void) {
 
 void furi_hal_nfc_timer_block_tx_start(uint32_t time_fc) {
     if(!block_tx_timer) return;
+    /* In the ST25R listener the frame is already several hundred microseconds
+     * old by the time the stack asks for the guard delay - it would only push
+     * the answer further outside the FDT. */
+    if(listener_activated) return;
     uint64_t us = ((uint64_t)time_fc * 1000ULL) / 13560ULL;
     if(us < 10) us = 10;
     block_tx_running = true;
