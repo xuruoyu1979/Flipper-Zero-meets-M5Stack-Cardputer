@@ -461,6 +461,7 @@ static FuriHalNfcError pn532_status_to_error(uint8_t status) {
 #define ST25R_REG_RX_CONF2 0x0C
 #define ST25R_REG_ISO14443A_NFC 0x05
 #define ST25R_REG_PASSIVE_TARGET 0x08
+#define ST25R_REG_PASSIVE_TARGET_STATUS 0x21
 #define ST25R_REG_STREAM_MODE 0x09
 #define ST25R_ISO14443A_no_tx_par 0x80
 #define ST25R_ISO14443A_no_rx_par 0x40
@@ -2636,9 +2637,27 @@ FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits)
         }
         st25r_cmd(ST25R_CMD_TX_NO_CRC);
         for(int i = 0; i < 20; i++) {
-            if(st25r_irq_read() & ST25R_IRQ_TXE) return FuriHalNfcErrorNone;
+            if(st25r_irq_read() & ST25R_IRQ_TXE) {
+                static uint8_t diag_tx = 0;
+                if(diag_tx < 16) {
+                    diag_tx++;
+                    uint8_t tst = 0;
+                    st25r_read_reg(ST25R_REG_PASSIVE_TARGET_STATUS, &tst);
+                    FURI_LOG_I(
+                        TAG,
+                        "LE tx n=%u %02X%02X%02X%02X tst=%02X",
+                        (unsigned)tx_bytes,
+                        tx_bytes > 0 ? tx_data[0] : 0,
+                        tx_bytes > 1 ? tx_data[1] : 0,
+                        tx_bytes > 2 ? tx_data[2] : 0,
+                        tx_bytes > 3 ? tx_data[3] : 0,
+                        tst);
+                }
+                return FuriHalNfcErrorNone;
+            }
             furi_delay_ms(1);
         }
+        FURI_LOG_W(TAG, "LE tx TIMEOUT n=%u", (unsigned)tx_bytes);
         return FuriHalNfcErrorCommunicationTimeout;
     }
 
