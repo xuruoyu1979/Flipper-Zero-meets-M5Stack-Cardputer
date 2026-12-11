@@ -25,7 +25,6 @@ set(FURI_HAL_SRCS
     "furi_hal_resources.c"
     "furi_hal_usb.c"
     "furi_hal_usb_cdc.c"
-    "furi_hal_flash_mode.c"
     "furi_hal_light.c"
     "furi_hal_vibro.c"
     "furi_hal_speaker.c"

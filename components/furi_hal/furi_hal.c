@@ -1,7 +1,6 @@
 #include "furi_hal.h"
 #include "boards/board.h"
 #include <furi_hal_gpio.h>
-#include "furi_hal_flash_mode.h"
 #include <esp_log.h>
 #include <nvs_flash.h>
 
@@ -66,6 +65,5 @@ void furi_hal_init(void) {
     furi_hal_display_init();
     furi_hal_speaker_init();
     furi_hal_nfc_init();
-    furi_hal_flash_mode_start();
     ESP_LOGI(TAG, "Init complete");
 }
