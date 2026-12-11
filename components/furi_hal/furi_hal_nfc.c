@@ -191,7 +191,7 @@ static bool listener_activated = false;    /* PN532 target mode active (reader p
  * line. MIFARE Classic expects the card answer within the ISO14443-A FDT
  * (86.4 us), so logging a frame is enough to make authentication fail. Set
  * to 1 only when a failed exchange needs to be inspected. */
-#define NFC_LISTENER_DIAG 0
+#define NFC_LISTENER_DIAG 1
 
 /* Cheap per-session counters + last frame snapshot. These are updated with a
  * memcpy in the hot path and printed once when the listener goes idle. */
