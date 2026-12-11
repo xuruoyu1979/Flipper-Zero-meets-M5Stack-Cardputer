@@ -217,6 +217,22 @@ static size_t listener_rx_len = 0;
  * the same way BitBuffer stores them. Only valid once listener_crypto_rx is
  * set: Crypto1 encrypts the parity bit and the protocol layer needs it to
  * keep the keystream in sync. */
+/* Wake the listener task from the ST25R3916 IRQ line (active low) instead of
+ * polling. Busy-waiting starved the idle task, and a 1 ms blocking delay was
+ * 10 ms of real latency on this board (100 Hz tick) - far outside the 86 us
+ * ISO14443-A FDT, which made the emulation look slow and flaky. */
+static TaskHandle_t listener_irq_task = NULL;
+static bool listener_irq_attached = false;
+
+static void IRAM_ATTR st25r_listener_irq_isr(void* arg) {
+    (void)arg;
+    BaseType_t woken = pdFALSE;
+    if(listener_irq_task) {
+        vTaskNotifyGiveFromISR(listener_irq_task, &woken);
+    }
+    portYIELD_FROM_ISR(woken);
+}
+
 static uint8_t listener_rx_parity[32];
 static size_t listener_rx_parity_bits = 0;
 
@@ -1974,11 +1990,20 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
         listener_activated = true;
     }
 
+    if(!listener_irq_attached) {
+        gpio_set_intr_type(ST25R_SPI_IRQ_PIN, GPIO_INTR_NEGEDGE);
+        gpio_isr_handler_add(ST25R_SPI_IRQ_PIN, st25r_listener_irq_isr, NULL);
+        listener_irq_attached = true;
+    }
+    listener_irq_task = xTaskGetCurrentTaskHandle();
+
     const bool forever = (timeout_ms == FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-    uint64_t waited_us = 0;
-    uint32_t idle_polls = 0;
+    const TickType_t start_tick = xTaskGetTickCount();
     for(;;) {
-        if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
+        if(nfc_listener_abort_requested()) {
+            listener_irq_task = NULL;
+            return FuriHalNfcEventAbortRequest;
+        }
 
         uint32_t irq = st25r_irq_read();          /* read clears the bits */
 
@@ -2073,33 +2098,35 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                     listener_crypto_rx ? 1 : 0);
             }
 #endif
+            listener_irq_task = NULL;
             return FuriHalNfcEventRxEnd;
         }
-        if(irq & ST25R_IRQ_NRE) return FuriHalNfcEventTimeout;
-        if(irq & (ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X)) return FuriHalNfcEventListenerActive;
+        if(irq & ST25R_IRQ_NRE) {
+            listener_irq_task = NULL;
+            return FuriHalNfcEventTimeout;
+        }
+        if(irq & (ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X)) {
+            listener_irq_task = NULL;
+            return FuriHalNfcEventListenerActive;
+        }
 
         if(!forever) {
-            if(waited_us >= (uint64_t)timeout_ms * 1000ULL) return FuriHalNfcEventTimeout;
-            waited_us += 25;
+            uint32_t elapsed_ms =
+                (uint32_t)(xTaskGetTickCount() - start_tick) * portTICK_PERIOD_MS;
+            if(elapsed_ms >= timeout_ms) {
+                listener_irq_task = NULL;
+                return FuriHalNfcEventTimeout;
+            }
         }
 
-        /* The card must answer within the ISO14443-A FDT (~86 us), so the
-         * busy phase polls every 25 us. furi_delay_us() does not yield
-         * though, and spinning here forever starved the idle task until the
-         * task watchdog killed the firmware. While the field is quiet, fall
-         * back to a blocking delay so the scheduler (and the watchdog) keeps
-         * running; the chip raises an interrupt for its own automatic
-         * answers too, so by the time a frame that needs the host (AUTH)
-         * arrives we are back in the fast phase. */
         if(irq != 0) {
-            idle_polls = 0;
+            /* Drain a notification that raced with the register read. */
+            ulTaskNotifyTake(pdTRUE, 0);
         } else {
-            idle_polls++;
-        }
-        if(idle_polls > 400) {
-            furi_delay_ms(1);
-        } else {
-            furi_delay_us(25);
+            /* Block until the chip asserts IRQ (falling edge) or one tick
+             * expires, whichever comes first. The idle task runs here, so no
+             * watchdog, and an interrupt wakes us within microseconds. */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
         }
     }
 }
