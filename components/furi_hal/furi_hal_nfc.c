@@ -217,22 +217,6 @@ static size_t listener_rx_len = 0;
  * the same way BitBuffer stores them. Only valid once listener_crypto_rx is
  * set: Crypto1 encrypts the parity bit and the protocol layer needs it to
  * keep the keystream in sync. */
-/* Wake the listener task from the ST25R3916 IRQ line (active low) instead of
- * polling. Busy-waiting starved the idle task, and a 1 ms blocking delay was
- * 10 ms of real latency on this board (100 Hz tick) - far outside the 86 us
- * ISO14443-A FDT, which made the emulation look slow and flaky. */
-static TaskHandle_t listener_irq_task = NULL;
-static bool listener_irq_attached = false;
-
-static void IRAM_ATTR st25r_listener_irq_isr(void* arg) {
-    (void)arg;
-    BaseType_t woken = pdFALSE;
-    if(listener_irq_task) {
-        vTaskNotifyGiveFromISR(listener_irq_task, &woken);
-    }
-    portYIELD_FROM_ISR(woken);
-}
-
 static uint8_t listener_rx_parity[32];
 static size_t listener_rx_parity_bits = 0;
 
@@ -1990,20 +1974,11 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
         listener_activated = true;
     }
 
-    if(!listener_irq_attached) {
-        gpio_set_intr_type(ST25R_SPI_IRQ_PIN, GPIO_INTR_NEGEDGE);
-        gpio_isr_handler_add(ST25R_SPI_IRQ_PIN, st25r_listener_irq_isr, NULL);
-        listener_irq_attached = true;
-    }
-    listener_irq_task = xTaskGetCurrentTaskHandle();
-
     const bool forever = (timeout_ms == FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-    const TickType_t start_tick = xTaskGetTickCount();
+    uint64_t waited_us = 0;
+    uint32_t quiet_polls = 0;
     for(;;) {
-        if(nfc_listener_abort_requested()) {
-            listener_irq_task = NULL;
-            return FuriHalNfcEventAbortRequest;
-        }
+        if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
 
         uint32_t irq = st25r_irq_read();          /* read clears the bits */
 
@@ -2098,35 +2073,33 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                     listener_crypto_rx ? 1 : 0);
             }
 #endif
-            listener_irq_task = NULL;
             return FuriHalNfcEventRxEnd;
         }
-        if(irq & ST25R_IRQ_NRE) {
-            listener_irq_task = NULL;
-            return FuriHalNfcEventTimeout;
-        }
-        if(irq & (ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X)) {
-            listener_irq_task = NULL;
-            return FuriHalNfcEventListenerActive;
-        }
+        if(irq & ST25R_IRQ_NRE) return FuriHalNfcEventTimeout;
+        if(irq & (ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X)) return FuriHalNfcEventListenerActive;
 
         if(!forever) {
-            uint32_t elapsed_ms =
-                (uint32_t)(xTaskGetTickCount() - start_tick) * portTICK_PERIOD_MS;
-            if(elapsed_ms >= timeout_ms) {
-                listener_irq_task = NULL;
-                return FuriHalNfcEventTimeout;
-            }
+            if(waited_us >= (uint64_t)timeout_ms * 1000ULL) return FuriHalNfcEventTimeout;
+            waited_us += 25;
         }
 
+        /* The card must answer within the ISO14443-A FDT (86 us), so poll the
+         * chip every 25 us - furi_delay_us() busy-waits. Spinning forever
+         * starves the idle task and trips the task watchdog, but yielding on
+         * every short gap put 10 ms (one 100 Hz tick) between the reader's
+         * frame and our answer. Only when the field has been silent for a full
+         * second - i.e. no transaction in progress - do we spend one tick to
+         * let the scheduler and the watchdog breathe. */
         if(irq != 0) {
-            /* Drain a notification that raced with the register read. */
-            ulTaskNotifyTake(pdTRUE, 0);
+            quiet_polls = 0;
         } else {
-            /* Block until the chip asserts IRQ (falling edge) or one tick
-             * expires, whichever comes first. The idle task runs here, so no
-             * watchdog, and an interrupt wakes us within microseconds. */
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
+            quiet_polls++;
+        }
+        if(quiet_polls > 40000) {
+            quiet_polls = 0;
+            furi_delay_ms(1);
+        } else {
+            furi_delay_us(25);
         }
     }
 }
