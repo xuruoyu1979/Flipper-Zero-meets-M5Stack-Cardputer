@@ -64,9 +64,16 @@ static NfcCommand nfc_scene_read_poller_callback_mf_classic(NfcGenericEvent even
             FURI_LOG_I(TAG, "Key cache found");
             mfc_event->data->poller_mode.mode = MfClassicPollerModeRead;
         } else {
-            FURI_LOG_I(TAG, "Key cache not found");
+            /* No cached key for this card: the dictionary attack would try
+             * keys, fail every authentication and drop to "card lost", which
+             * leaves the user with nothing to save. The card was already
+             * detected (UID/ATQA/SAK are known), so go straight to the result
+             * screen; it warns that the keys were not recovered and still
+             * lets the user Save and emulate at UID level. Key recovery stays
+             * available from the saved card menu ("Extract MFC Keys"). */
+            FURI_LOG_I(TAG, "Key cache not found - saving UID only");
             view_dispatcher_send_custom_event(
-                instance->view_dispatcher, NfcCustomEventPollerIncomplete);
+                instance->view_dispatcher, NfcCustomEventPollerSuccess);
             command = NfcCommandStop;
         }
     } else if(mfc_event->type == MfClassicPollerEventTypeRequestReadSector) {
