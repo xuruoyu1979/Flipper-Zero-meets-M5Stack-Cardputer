@@ -162,11 +162,22 @@ static MfClassicListenerCommand
             bit_lib_bytes_to_num_be(instance->auth_context.nt.data, sizeof(MfClassicNt));
 
         if(ar_num != crypto1_prng_successor(nt_num, 64)) {
-            FURI_LOG_T(
-                TAG,
-                "Wrong reader key: %08lX != %08lX",
-                ar_num,
-                crypto1_prng_successor(nt_num, 64));
+            /* Authentication failed, so the timing window is already gone -
+             * logging here costs nothing. Keep it short and rate limited. */
+            static uint8_t diag_auth2 = 0;
+            if(diag_auth2 < 6) {
+                diag_auth2++;
+                const uint8_t* ct = bit_buffer_get_data(buff);
+                const uint8_t* pt = bit_buffer_get_data(instance->rx_plain_buffer);
+                FURI_LOG_I(
+                    TAG,
+                    "AUTH2 miss ct=%02X%02X%02X%02X%02X%02X%02X%02X "
+                    "pt=%02X%02X%02X%02X%02X%02X%02X%02X ar=%08lX exp=%08lX",
+                    ct[0], ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], ct[7],
+                    pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7],
+                    ar_num,
+                    crypto1_prng_successor(nt_num, 64));
+            }
             command = MfClassicListenerCommandSleep;
             break;
         }
