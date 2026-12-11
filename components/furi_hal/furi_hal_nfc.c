@@ -207,6 +207,9 @@ static uint8_t listener_last_tx_len = 0;
  * the reader's frames carry an encrypted parity bit, so the chip must hand us
  * the raw 9-bit stream (ISO14443A_NFC.no_rx_par) and skip its CRC check. */
 static bool listener_crypto_rx = false;
+/* Set when a plaintext AUTH (0x60/0x61) arrives: the answer to it is the
+ * Crypto1 Nt, after which every frame from the reader is encrypted. */
+static bool listener_auth_pending = false;
 
 static uint8_t listener_rx_buf[253];
 static size_t listener_rx_len = 0;
@@ -1815,6 +1818,7 @@ static void st25r_pta_write(const uint8_t* values) {
 
 static void st25r_listener_enter(void) {
     listener_crypto_rx = false;
+    listener_auth_pending = false;
     listener_rx_count = 0;
     listener_auth_count = 0;
     listener_tx_count = 0;
@@ -2021,6 +2025,7 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
             listener_rx_count++;
             if(out >= 2 && (listener_rx_buf[0] == 0x60 || listener_rx_buf[0] == 0x61)) {
                 listener_auth_count++;
+                listener_auth_pending = true;
             }
             listener_last_rx_len = (out > sizeof(listener_last_rx)) ? sizeof(listener_last_rx) :
                                                                      (uint8_t)out;
@@ -2710,6 +2715,19 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
                 if(listener_last_tx_len) {
                     memcpy(listener_last_tx, tx_data, listener_last_tx_len);
                 }
+                if(listener_auth_pending) {
+                    /* The Nt answer just went out: from now on the reader's
+                     * frames carry an encrypted parity bit. Switch the
+                     * receiver to the raw 9-bit stream and drop the chip CRC
+                     * check (Flipper verifies CRC after decryption). */
+                    listener_auth_pending = false;
+                    uint8_t aux = 0;
+                    if(st25r_read_reg(ST25R_REG_AUX, &aux)) {
+                        st25r_write_reg(ST25R_REG_AUX, (uint8_t)(aux | 0x80)); /* no_crc_rx */
+                    }
+                    listener_crypto_rx = true;
+                    st25r_set_iso14443a_mode(ST25R_ISO14443A_no_rx_par);
+                }
 #if NFC_LISTENER_DIAG
                 {
                     uint8_t tst = 0;
@@ -3248,19 +3266,9 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_tx_custom_parity(
 
         st25r_set_iso14443a_mode(ST25R_ISO14443A_no_tx_par);
         FuriHalNfcError error = st25r_listener_tx_frame(packed, packed_bits);
-
-        if(error == FuriHalNfcErrorNone && tx_bits >= 4 * 8) {
-            /* A full Crypto1 frame went out (the 4-byte Nt answer): the
-             * reader's next frames are encrypted, including their parity. */
-            uint8_t aux = 0;
-            if(st25r_read_reg(ST25R_REG_AUX, &aux)) {
-                st25r_write_reg(ST25R_REG_AUX, (uint8_t)(aux | 0x80)); /* no_crc_rx */
-            }
-            listener_crypto_rx = true;
-            st25r_set_iso14443a_mode(ST25R_ISO14443A_no_rx_par);
-        } else {
-            st25r_set_iso14443a_mode(0x00);
-        }
+        /* Keep the 9-bit receive mode once Crypto1 started; otherwise make
+         * sure the next frame is framed as a plain 8-bit one. */
+        if(!listener_crypto_rx) st25r_set_iso14443a_mode(0x00);
         return error;
     }
 
