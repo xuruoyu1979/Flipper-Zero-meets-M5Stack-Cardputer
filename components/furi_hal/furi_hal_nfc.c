@@ -213,6 +213,12 @@ static bool listener_auth_pending = false;
 
 static uint8_t listener_rx_buf[253];
 static size_t listener_rx_len = 0;
+/* Parity bits of the last received frame, one bit per data byte, bit-packed
+ * the same way BitBuffer stores them. Only valid once listener_crypto_rx is
+ * set: Crypto1 encrypts the parity bit and the protocol layer needs it to
+ * keep the keystream in sync. */
+static uint8_t listener_rx_parity[32];
+static size_t listener_rx_parity_bits = 0;
 
 /* Type-4 (ISO-DEP) NDEF emulation: when set, listener_wait_event runs a
  * self-contained Bruce-style TgInitAsTarget/TgGetData/TgSetData APDU loop
@@ -1944,11 +1950,13 @@ static void st25r_listener_trace_dump(const char* why) {
     if(listener_rx_count == 0 && listener_tx_count == 0) return;
     FURI_LOG_I(
         TAG,
-        "LE %s rx=%u auth=%u tx=%u rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
+        "LE %s rx=%u auth=%u tx=%u rxn=%u txn=%u rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
         why,
         (unsigned)listener_rx_count,
         (unsigned)listener_auth_count,
         (unsigned)listener_tx_count,
+        (unsigned)listener_last_rx_len,
+        (unsigned)listener_last_tx_len,
         listener_last_rx_len > 0 ? listener_last_rx[0] : 0,
         listener_last_rx_len > 1 ? listener_last_rx[1] : 0,
         listener_last_rx_len > 2 ? listener_last_rx[2] : 0,
@@ -2008,6 +2016,7 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                  * Crypto1 implementation works on plain 8-bit bytes. */
                 out = (bytes * 8) / 9;
                 if(out > sizeof(listener_rx_buf)) out = sizeof(listener_rx_buf);
+                memset(listener_rx_parity, 0, sizeof(listener_rx_parity));
                 for(size_t i = 0; i < out; i++) {
                     uint8_t v = 0;
                     size_t base = i * 9;
@@ -2016,10 +2025,17 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                         v |= (uint8_t)(((raw[p >> 3] >> (p & 7)) & 1) << b);
                     }
                     listener_rx_buf[i] = v;
+
+                    size_t pp = base + 8;
+                    if((raw[pp >> 3] >> (pp & 7)) & 1) {
+                        listener_rx_parity[i >> 3] |= (uint8_t)(1u << (i & 7));
+                    }
                 }
+                listener_rx_parity_bits = out;
             } else {
                 if(out > sizeof(listener_rx_buf)) out = sizeof(listener_rx_buf);
                 memcpy(listener_rx_buf, raw, out);
+                listener_rx_parity_bits = 0;
             }
             listener_rx_len = out;
 
@@ -2834,6 +2850,23 @@ FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, 
     return err;
 }
 
+FuriHalNfcError furi_hal_nfc_listener_rx_parity(uint8_t* parity, size_t parity_size, size_t* bits) {
+    if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
+    if(listener_rx_parity_bits == 0) {
+        *bits = 0;
+        return FuriHalNfcErrorNone;
+    }
+    size_t bytes = (listener_rx_parity_bits + 7) / 8;
+    if(bytes > parity_size) {
+        *bits = 0;
+        return FuriHalNfcErrorBufferOverflow;
+    }
+    memcpy(parity, listener_rx_parity, bytes);
+    *bits = listener_rx_parity_bits;
+    listener_rx_parity_bits = 0;
+    return FuriHalNfcErrorNone;
+}
+
 FuriHalNfcError furi_hal_nfc_listener_sleep(void) {
     if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
         st25r_listener_trace_dump("sleep");
@@ -3452,6 +3485,7 @@ FuriHalNfcError furi_hal_nfc_poller_tx(const uint8_t* d, size_t b) { UNUSED(d); 
 FuriHalNfcError furi_hal_nfc_poller_rx(uint8_t* d, size_t s, size_t* b) { UNUSED(d); UNUSED(s); UNUSED(b); return FuriHalNfcErrorCommunication; }
 FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* d, size_t b) { UNUSED(d); UNUSED(b); return FuriHalNfcErrorCommunication; }
 FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* d, size_t s, size_t* b) { UNUSED(d); UNUSED(s); UNUSED(b); return FuriHalNfcErrorCommunication; }
+FuriHalNfcError furi_hal_nfc_listener_rx_parity(uint8_t* p, size_t ps, size_t* b) { UNUSED(p); UNUSED(ps); UNUSED(b); return FuriHalNfcErrorCommunication; }
 FuriHalNfcError furi_hal_nfc_listener_sleep(void) { return FuriHalNfcErrorNone; }
 FuriHalNfcError furi_hal_nfc_listener_idle(void) { return FuriHalNfcErrorNone; }
 FuriHalNfcError furi_hal_nfc_listener_enable_rx(void) { return FuriHalNfcErrorNone; }

@@ -139,6 +139,67 @@ void crypto1_encrypt(Crypto1* crypto, uint8_t* keystream, const BitBuffer* buff,
     }
 }
 
+void crypto1_decrypt_parity(Crypto1* crypto, const BitBuffer* buff, BitBuffer* out) {
+    furi_assert(crypto);
+    furi_assert(buff);
+    furi_assert(out);
+
+    size_t bytes = bit_buffer_get_size_bytes(buff);
+    bit_buffer_set_size_bytes(out, bytes);
+
+    const uint8_t* cipher = bit_buffer_get_data(buff);
+    const uint8_t* parity = bit_buffer_get_parity(buff);
+
+    for(size_t i = 0; i < bytes; i++) {
+        uint8_t plain = 0;
+        for(size_t j = 0; j < 8; j++) {
+            /* Feed the ciphertext bit with is_encrypted = 1: the filter output
+             * is mixed in, which is equivalent to feeding the plaintext bit
+             * for the LFSR advance. */
+            plain |= (uint8_t)(crypto1_bit(crypto, (cipher[i] >> j) & 1, 1) << j);
+        }
+        bool par = ((parity[i >> 3] >> (i & 7)) & 1) != 0;
+        crypto1_bit(crypto, par, 1);
+        bit_buffer_set_byte(out, i, plain);
+    }
+}
+
+void crypto1_encrypt_parity(Crypto1* crypto, const BitBuffer* buff, BitBuffer* out) {
+    furi_assert(crypto);
+    furi_assert(buff);
+    furi_assert(out);
+
+    size_t bits = bit_buffer_get_size(buff);
+    bit_buffer_set_size(out, bits);
+
+    const uint8_t* plain = bit_buffer_get_data(buff);
+
+    if(bits < 8) {
+        /* Sub-byte frame (ACK/NAK): no parity bit, just the keystream. */
+        uint8_t cipher = 0;
+        for(size_t j = 0; j < bits; j++) {
+            uint8_t bit = (plain[0] >> j) & 1;
+            cipher |= (uint8_t)((crypto1_bit(crypto, bit, 0) ^ bit) << j);
+        }
+        bit_buffer_set_byte(out, 0, cipher);
+        return;
+    }
+
+    size_t bytes = bits / 8;
+    for(size_t i = 0; i < bytes; i++) {
+        uint8_t cipher = 0;
+        for(size_t j = 0; j < 8; j++) {
+            uint8_t bit = (plain[i] >> j) & 1;
+            cipher |= (uint8_t)((crypto1_bit(crypto, bit, 0) ^ bit) << j);
+        }
+        /* Keystream bit for the parity position, encrypted with the plaintext
+         * parity, then folded into the LFSR like any other bit on the air. */
+        bool par = ((crypto1_filter(crypto->odd) ^ nfc_util_odd_parity8(plain[i])) & 0x01) != 0;
+        crypto1_bit(crypto, par, 0);
+        bit_buffer_set_byte_with_parity(out, i, cipher, par);
+    }
+}
+
 void crypto1_encrypt_reader_nonce(
     Crypto1* crypto,
     uint64_t key,

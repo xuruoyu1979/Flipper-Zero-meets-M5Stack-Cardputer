@@ -30,6 +30,28 @@ void crypto1_decrypt(Crypto1* crypto, const BitBuffer* buff, BitBuffer* out);
 
 void crypto1_encrypt(Crypto1* crypto, uint8_t* keystream, const BitBuffer* buff, BitBuffer* out);
 
+/**
+ * @brief Crypto1 decryption that also advances the LFSR over the parity bit.
+ *
+ * A MIFARE frame carries 9 bits per byte: 8 data bits plus an encrypted
+ * parity bit, and the cipher state advances over all of them. Feeding only
+ * the data bits desynchronises the keystream after the very first byte, so
+ * the card emulation never completes the authentication handshake.
+ *
+ * @param[in]  buff ciphertext, parity available via bit_buffer_get_parity()
+ * @param[out] out  plaintext
+ */
+void crypto1_decrypt_parity(Crypto1* crypto, const BitBuffer* buff, BitBuffer* out);
+
+/**
+ * @brief Crypto1 encryption that produces and consumes the parity bit.
+ *
+ * Counterpart of crypto1_decrypt_parity(). The encrypted parity bits end up
+ * in out's parity array (bit_buffer_get_parity()), so the HAL can transmit
+ * them as the 9th bit of each symbol.
+ */
+void crypto1_encrypt_parity(Crypto1* crypto, const BitBuffer* buff, BitBuffer* out);
+
 void crypto1_encrypt_reader_nonce(
     Crypto1* crypto,
     uint64_t key,

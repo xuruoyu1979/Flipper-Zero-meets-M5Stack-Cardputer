@@ -274,6 +274,22 @@ FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits)
 FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, size_t* rx_bits);
 
 /**
+ * @brief Get the parity bits of the last received listener frame.
+ *
+ * Only meaningful for the ST25R3916 backend once Crypto1 traffic started: the
+ * chip delivers the raw 9-bit symbols, the HAL keeps the 8 data bits in
+ * furi_hal_nfc_listener_rx() and hands the 9th (encrypted parity) bit back
+ * here. Bit i of the buffer is the parity of data byte i, LSB first - the
+ * layout BitBuffer uses for bit_buffer_get_parity().
+ *
+ * @param[out] parity      destination, at least (bits + 7) / 8 bytes
+ * @param[in]  parity_size destination size in bytes
+ * @param[out] bits        number of parity bits available
+ */
+FuriHalNfcError
+    furi_hal_nfc_listener_rx_parity(uint8_t* parity, size_t parity_size, size_t* bits);
+
+/**
  * @brief Arm Bruce-style ISO-DEP Type-4 NDEF card emulation (PN532 backend).
  *
  * When an NDEF message is set, the listener emulates a generic NFC-Forum

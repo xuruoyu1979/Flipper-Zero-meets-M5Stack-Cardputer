@@ -162,6 +162,22 @@ static int32_t nfc_worker_listener(void* context) {
             furi_hal_nfc_listener_rx(
                 instance->rx_buffer, sizeof(instance->rx_buffer), &instance->rx_bits);
             bit_buffer_copy_bits(event_data.buffer, instance->rx_buffer, instance->rx_bits);
+            /* Crypto1 (MIFARE Classic) encrypts the parity bit as well. The
+             * HAL keeps it separately, so put it back into the buffer - the
+             * Crypto1 decryption must advance over all nine bits per byte. */
+            {
+                size_t parity_bits = 0;
+                uint8_t parity[64];
+                if(furi_hal_nfc_listener_rx_parity(parity, sizeof(parity), &parity_bits) ==
+                       FuriHalNfcErrorNone &&
+                   parity_bits > 0) {
+                    for(size_t i = 0; i < parity_bits; i++) {
+                        bool p = ((parity[i >> 3] >> (i & 7)) & 1) != 0;
+                        uint8_t byte = bit_buffer_get_byte(event_data.buffer, i);
+                        bit_buffer_set_byte_with_parity(event_data.buffer, i, byte, p);
+                    }
+                }
+            }
             command = instance->callback(nfc_event, instance->context);
             if(command == NfcCommandStop) {
                 break;

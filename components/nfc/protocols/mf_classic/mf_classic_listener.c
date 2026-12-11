@@ -138,9 +138,17 @@ static MfClassicListenerCommand
             command = MfClassicListenerCommandSleep;
             break;
         }
-        bit_buffer_write_bytes_mid(buff, instance->auth_context.nr.data, 0, sizeof(MfClassicNr));
+        /* The reader answers with {Nr_enc, Ar_enc}, 9 bits per byte (data +
+         * encrypted parity). Decrypt over all nine bits; feeding only the data
+         * bits desynchronises the keystream and the reader rejects At. */
+        crypto1_decrypt_parity(instance->crypto, buff, instance->rx_plain_buffer);
         bit_buffer_write_bytes_mid(
-            buff, instance->auth_context.ar.data, sizeof(MfClassicNr), sizeof(MfClassicAr));
+            instance->rx_plain_buffer, instance->auth_context.nr.data, 0, sizeof(MfClassicNr));
+        bit_buffer_write_bytes_mid(
+            instance->rx_plain_buffer,
+            instance->auth_context.ar.data,
+            sizeof(MfClassicNr),
+            sizeof(MfClassicAr));
 
         if(instance->callback) {
             instance->mfc_event.type = MfClassicListenerEventTypeAuthContextPartCollected,
@@ -148,20 +156,16 @@ static MfClassicListenerCommand
             instance->callback(instance->generic_event, instance->context);
         }
 
-        uint32_t nr_num =
-            bit_lib_bytes_to_num_be(instance->auth_context.nr.data, sizeof(MfClassicNr));
         uint32_t ar_num =
             bit_lib_bytes_to_num_be(instance->auth_context.ar.data, sizeof(MfClassicAr));
-
-        crypto1_word(instance->crypto, nr_num, 1);
         uint32_t nt_num =
             bit_lib_bytes_to_num_be(instance->auth_context.nt.data, sizeof(MfClassicNt));
-        uint32_t secret_poller = ar_num ^ crypto1_word(instance->crypto, 0, 0);
-        if(secret_poller != crypto1_prng_successor(nt_num, 64)) {
+
+        if(ar_num != crypto1_prng_successor(nt_num, 64)) {
             FURI_LOG_T(
                 TAG,
                 "Wrong reader key: %08lX != %08lX",
-                secret_poller,
+                ar_num,
                 crypto1_prng_successor(nt_num, 64));
             command = MfClassicListenerCommandSleep;
             break;
@@ -171,8 +175,8 @@ static MfClassicListenerCommand
         bit_lib_num_to_bytes_be(at_num, sizeof(uint32_t), instance->auth_context.at.data);
         bit_buffer_copy_bytes(
             instance->tx_plain_buffer, instance->auth_context.at.data, sizeof(MfClassicAr));
-        crypto1_encrypt(
-            instance->crypto, NULL, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
+        crypto1_encrypt_parity(
+            instance->crypto, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
         iso14443_3a_listener_tx_with_custom_parity(
             instance->iso14443_3a_listener, instance->tx_encrypted_buffer);
 
@@ -227,8 +231,8 @@ static MfClassicListenerCommand
         bit_buffer_copy_bytes(
             instance->tx_plain_buffer, access_block.data, sizeof(MfClassicBlock));
         iso14443_crc_append(Iso14443CrcTypeA, instance->tx_plain_buffer);
-        crypto1_encrypt(
-            instance->crypto, NULL, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
+        crypto1_encrypt_parity(
+            instance->crypto, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
         iso14443_3a_listener_tx_with_custom_parity(
             instance->iso14443_3a_listener, instance->tx_encrypted_buffer);
         command = MfClassicListenerCommandProcessed;
@@ -546,8 +550,8 @@ static void mf_classic_listener_send_short_frame(MfClassicListener* instance, ui
     bit_buffer_set_size(instance->tx_plain_buffer, 4);
     bit_buffer_set_byte(instance->tx_plain_buffer, 0, data);
     if(instance->comm_state == MfClassicListenerCommStateEncrypted) {
-        crypto1_encrypt(
-            instance->crypto, NULL, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
+        crypto1_encrypt_parity(
+            instance->crypto, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
         tx_buffer = instance->tx_encrypted_buffer;
     }
 
@@ -572,7 +576,7 @@ NfcCommand mf_classic_listener_run(NfcGenericEvent event, void* context) {
         (iso3_event->type == Iso14443_3aListenerEventTypeReceivedStandardFrame)) {
         if(instance->comm_state == MfClassicListenerCommStateEncrypted) {
             if(instance->state == MfClassicListenerStateAuthComplete) {
-                crypto1_decrypt(
+                crypto1_decrypt_parity(
                     instance->crypto, iso3_event->data->buffer, instance->rx_plain_buffer);
                 rx_buffer_plain = instance->rx_plain_buffer;
                 if(iso14443_crc_check(Iso14443CrcTypeA, rx_buffer_plain)) {
