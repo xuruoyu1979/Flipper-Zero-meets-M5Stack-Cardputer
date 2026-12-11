@@ -2007,7 +2007,20 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
         if(irq & ST25R_IRQ_RXE_PTA) {
             /* The chip answered this frame by itself (REQA/WUPA and the
              * anticollision SELs). Delivering it to the app would make the
-             * host transmit a second answer on top of the automatic one. */
+             * host transmit a second answer on top of the automatic one.
+             *
+             * Once the target has been selected, the automatic anticollision
+             * must be switched off - upstream does the same on ListenerActive.
+             * Left enabled, the chip keeps auto-answering the frames that
+             * follow the selection (AUTH), so the reader receives UID/SAK data
+             * instead of Nt and gives up. */
+            uint8_t pst = 0;
+            if(st25r_read_reg(ST25R_REG_PASSIVE_TARGET_STATUS, &pst) && (pst & 0x0F) >= 5) {
+                uint8_t ptc = 0;
+                if(st25r_read_reg(ST25R_REG_PASSIVE_TARGET, &ptc) && !(ptc & 0x01)) {
+                    st25r_write_reg(ST25R_REG_PASSIVE_TARGET, (uint8_t)(ptc | 0x01));
+                }
+            }
         }
         if(irq & ST25R_IRQ_RXE) {
             uint8_t fs1 = 0, fs2 = 0;
