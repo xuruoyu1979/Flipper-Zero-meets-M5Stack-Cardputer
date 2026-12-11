@@ -559,6 +559,44 @@ static bool st25r_read_reg(uint8_t reg, uint8_t* val) {
                BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, &cmd, 1, val, 1, pdMS_TO_TICKS(50)) == ESP_OK;
 }
 
+/* The ST25R3916 auto-increments the register address inside one SPI
+ * transaction. Every transaction costs an acquire/release plus the transfer,
+ * and the listener has only ~87 us to answer, so read/write several
+ * consecutive registers at once instead of one call per register. */
+static bool st25r_read_regs(uint8_t reg, uint8_t* data, size_t len) {
+    if(len == 0 || len > 32) return false;
+    if(nfc_backend == NfcBackendSt25r3916Spi) {
+        uint8_t tx[33];
+        uint8_t rx[33];
+        memset(tx, 0, sizeof(tx));
+        memset(rx, 0, sizeof(rx));
+        tx[0] = 0x40 | (reg & 0x3F);
+        furi_hal_spi_acquire(&st25r_spi_handle);
+        bool ok = furi_hal_spi_bus_trx(&st25r_spi_handle, tx, rx, len + 1, 50);
+        furi_hal_spi_release(&st25r_spi_handle);
+        if(ok) memcpy(data, &rx[1], len);
+        return ok;
+    }
+    uint8_t cmd = 0x40 | (reg & 0x3F);
+    return i2c_master_write_read_device(
+               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, &cmd, 1, data, len, pdMS_TO_TICKS(50)) == ESP_OK;
+}
+
+static bool st25r_write_regs(uint8_t reg, const uint8_t* data, size_t len) {
+    if(len == 0 || len > 32) return false;
+    uint8_t buf[33];
+    buf[0] = reg & 0x3F;
+    memcpy(&buf[1], data, len);
+    if(nfc_backend == NfcBackendSt25r3916Spi) {
+        furi_hal_spi_acquire(&st25r_spi_handle);
+        bool ok = furi_hal_spi_bus_tx(&st25r_spi_handle, buf, len + 1, 50);
+        furi_hal_spi_release(&st25r_spi_handle);
+        return ok;
+    }
+    return i2c_master_write_to_device(
+               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, buf, len + 1, pdMS_TO_TICKS(50)) == ESP_OK;
+}
+
 static bool st25r_write_reg(uint8_t reg, uint8_t val) {
     uint8_t buf[2] = {reg & 0x3F, val};
     if(nfc_backend == NfcBackendSt25r3916Spi) {
@@ -1802,7 +1840,8 @@ static FuriHalNfcEvent pn532_type4_ndef_emulate(void) {
 
 static uint32_t st25r_irq_read(void) {
     uint8_t b[4] = {0, 0, 0, 0};
-    for(int i = 0; i < 4; i++) st25r_read_reg(ST25R_REG_MAIN_INT + i, &b[i]);
+    /* Four consecutive interrupt registers -> one transaction. */
+    st25r_read_regs(ST25R_REG_MAIN_INT, b, 4);
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
            ((uint32_t)b[3] << 24);
 }
@@ -2014,10 +2053,9 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
              * the app receive REQA itself and answer nonsense. */
         }
         if(irq & ST25R_IRQ_RXE) {
-            uint8_t fs1 = 0, fs2 = 0;
-            st25r_read_reg(ST25R_REG_FIFO_STAT1, &fs1);
-            st25r_read_reg(ST25R_REG_FIFO_STAT2, &fs2);
-            size_t bytes = (size_t)fs1 | ((size_t)(fs2 >> 6) << 8);
+            uint8_t fs[2] = {0, 0};
+            st25r_read_regs(ST25R_REG_FIFO_STAT1, fs, 2);
+            size_t bytes = (size_t)fs[0] | ((size_t)(fs[1] >> 6) << 8);
             uint8_t raw[64];
             if(bytes > sizeof(raw)) bytes = sizeof(raw);
             if(bytes > 0) st25r_read_fifo(raw, bytes);
@@ -2760,9 +2798,13 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
     {
         size_t tx_bytes = (tx_bits + 7) / 8;
         st25r_cmd(ST25R_CMD_CLEAR_FIFO);
-        st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)((tx_bits / 8) >> 5));
-        st25r_write_reg(
-            ST25R_REG_NUM_TX2, (uint8_t)((((tx_bits / 8) & 0x1F) << 3) | (tx_bits % 8)));
+        {
+            /* NUM_TX1/NUM_TX2 are consecutive: one 2-byte write. */
+            uint8_t ntx[2] = {
+                (uint8_t)((tx_bits / 8) >> 5),
+                (uint8_t)((((tx_bits / 8) & 0x1F) << 3) | (tx_bits % 8))};
+            st25r_write_regs(ST25R_REG_NUM_TX1, ntx, 2);
+        }
         if(tx_bytes > 0 && !st25r_write_fifo(tx_data, tx_bytes)) {
             return FuriHalNfcErrorCommunication;
         }
