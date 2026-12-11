@@ -1968,6 +1968,7 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
 
     const bool forever = (timeout_ms == FURI_HAL_NFC_EVENT_WAIT_FOREVER);
     uint64_t waited_us = 0;
+    uint32_t idle_polls = 0;
     for(;;) {
         if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
 
@@ -2065,9 +2066,25 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
             if(waited_us >= (uint64_t)timeout_ms * 1000ULL) return FuriHalNfcEventTimeout;
             waited_us += 25;
         }
-        /* The card must answer within the ISO14443-A FDT (~86 us). A 1 ms
-         * poll delay put the answer way outside the reader's window. */
-        furi_delay_us(25);
+
+        /* The card must answer within the ISO14443-A FDT (~86 us), so the
+         * busy phase polls every 25 us. furi_delay_us() does not yield
+         * though, and spinning here forever starved the idle task until the
+         * task watchdog killed the firmware. While the field is quiet, fall
+         * back to a blocking delay so the scheduler (and the watchdog) keeps
+         * running; the chip raises an interrupt for its own automatic
+         * answers too, so by the time a frame that needs the host (AUTH)
+         * arrives we are back in the fast phase. */
+        if(irq != 0) {
+            idle_polls = 0;
+        } else {
+            idle_polls++;
+        }
+        if(idle_polls > 400) {
+            furi_delay_ms(1);
+        } else {
+            furi_delay_us(25);
+        }
     }
 }
 
