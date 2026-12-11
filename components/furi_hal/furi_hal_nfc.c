@@ -1955,16 +1955,16 @@ static void st25r_listener_trace_dump(const char* why) {
     if(listener_rx_count == 0 && listener_tx_count == 0) return;
     FURI_LOG_I(
         TAG,
-        "LE %s rx=%u auth=%u tx=%u rxn=%u txn=%u dt=%lldus rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
+        "LE %s rx=%u auth=%u tx=%u rxn=%u txn=%u dt=%ldus rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
         why,
         (unsigned)listener_rx_count,
         (unsigned)listener_auth_count,
         (unsigned)listener_tx_count,
         (unsigned)listener_last_rx_len,
         (unsigned)listener_last_tx_len,
-        (long long)((listener_rx_us && listener_tx_us && listener_tx_us > listener_rx_us) ?
-                        (listener_tx_us - listener_rx_us) :
-                        0),
+        (unsigned long)((listener_rx_us && listener_tx_us && listener_tx_us > listener_rx_us) ?
+                            (listener_tx_us - listener_rx_us) :
+                            0),
         listener_last_rx_len > 0 ? listener_last_rx[0] : 0,
         listener_last_rx_len > 1 ? listener_last_rx[1] : 0,
         listener_last_rx_len > 2 ? listener_last_rx[2] : 0,
