@@ -141,6 +141,7 @@ static uint32_t mf_classic_auth2_try(
     uint32_t prime_in,
     const uint8_t* ct,
     const uint8_t* par,
+    bool parity_step,
     bool parity_first) {
     Crypto1 c;
     crypto1_init(&c, key);
@@ -148,11 +149,12 @@ static uint32_t mf_classic_auth2_try(
 
     uint8_t dec[8] = {0};
     for(size_t i = 0; i < 8; i++) {
-        if(parity_first) crypto1_bit(&c, (par[i >> 3] >> (i & 7)) & 1, 1);
+        bool pbit = ((par[i >> 3] >> (i & 7)) & 1) != 0;
+        if(parity_step && parity_first) crypto1_bit(&c, pbit, 1);
         for(size_t j = 0; j < 8; j++) {
             dec[i] |= (uint8_t)(crypto1_bit(&c, (ct[i] >> j) & 1, 1) << j);
         }
-        if(!parity_first) crypto1_bit(&c, (par[i >> 3] >> (i & 7)) & 1, 1);
+        if(parity_step && !parity_first) crypto1_bit(&c, pbit, 1);
     }
     return ((uint32_t)dec[4] << 24) | ((uint32_t)dec[5] << 16) | ((uint32_t)dec[6] << 8) |
            dec[7];
@@ -213,22 +215,21 @@ static MfClassicListenerCommand
                 if(key_num == 0) key_num = 0xFFFFFFFFFFFFULL; /* same fallback as above */
 
                 uint32_t exp_ar = crypto1_prng_successor(nt_num, 64);
-                uint32_t ar_nt = mf_classic_auth2_try(
-                    key_num, nt_num ^ iso14443_3a_get_cuid(instance->data->iso14443_3a_data),
-                    ct, par, false);
-                uint32_t ar_ntf = mf_classic_auth2_try(
-                    key_num, nt_num ^ iso14443_3a_get_cuid(instance->data->iso14443_3a_data),
-                    ct, par, true);
-                uint32_t ar_p = mf_classic_auth2_try(
-                    key_num, nt_num, ct, par, false);
-                uint32_t ar_pf = mf_classic_auth2_try(
-                    key_num, nt_num, ct, par, true);
+                uint32_t cuid_v = iso14443_3a_get_cuid(instance->data->iso14443_3a_data);
+                /* Bit order in the answer string: [prime nt^cuid | nt]
+                 * x [parity stepped | not stepped] x [parity last | first] */
+                uint32_t ar_nt = mf_classic_auth2_try(key_num, nt_num ^ cuid_v, ct, par, true, false);
+                uint32_t ar_ntf = mf_classic_auth2_try(key_num, nt_num ^ cuid_v, ct, par, true, true);
+                uint32_t ar_p = mf_classic_auth2_try(key_num, nt_num, ct, par, true, false);
+                uint32_t ar_pf = mf_classic_auth2_try(key_num, nt_num, ct, par, true, true);
+                uint32_t ar_n = mf_classic_auth2_try(key_num, nt_num ^ cuid_v, ct, par, false, false);
+                uint32_t ar_np = mf_classic_auth2_try(key_num, nt_num, ct, par, false, false);
 
                 FURI_LOG_I(
                     TAG,
                     "AUTH2 miss ct=%02X%02X%02X%02X%02X%02X%02X%02X "
                     "pt=%02X%02X%02X%02X%02X%02X%02X%02X "
-                    "ar=%08lX exp=%08lX k=%08lX%04lX nt=%08lX cuid=%08lX H=%d%d%d%d",
+                    "ar=%08lX exp=%08lX k=%08lX%04lX nt=%08lX cuid=%08lX H=%d%d%d%d%d%d",
                     ct[0], ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], ct[7],
                     pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7],
                     (unsigned long)ar_num,
@@ -240,7 +241,9 @@ static MfClassicListenerCommand
                     (int)(ar_nt == exp_ar),
                     (int)(ar_ntf == exp_ar),
                     (int)(ar_p == exp_ar),
-                    (int)(ar_pf == exp_ar));
+                    (int)(ar_pf == exp_ar),
+                    (int)(ar_n == exp_ar),
+                    (int)(ar_np == exp_ar));
                 }
             }
             command = MfClassicListenerCommandSleep;
