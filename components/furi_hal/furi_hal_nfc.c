@@ -186,6 +186,11 @@ static bool listener_configured = false;   /* TgInitAsTarget params cached */
 static bool listener_activated = false;    /* PN532 target mode active (reader present) */
 
 /* Listener RX buffer: stores data from TgInitAsTarget or TgGetData responses */
+/* Set once the passive target has sent its first Crypto1 frame: from then on
+ * the reader's frames carry an encrypted parity bit, so the chip must hand us
+ * the raw 9-bit stream (ISO14443A_NFC.no_rx_par) and skip its CRC check. */
+static bool listener_crypto_rx = false;
+
 static uint8_t listener_rx_buf[253];
 static size_t listener_rx_len = 0;
 
@@ -1792,6 +1797,7 @@ static void st25r_pta_write(const uint8_t* values) {
 }
 
 static void st25r_listener_enter(void) {
+    listener_crypto_rx = false;
     st25r_cmd(0xC1);                              /* SET_DEFAULT */
     furi_delay_ms(5);
     st25r_write_reg(ST25R_REG_IO_CONF2, 0x80);    /* 3.3 V supply */
@@ -1962,9 +1968,31 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
             st25r_read_reg(ST25R_REG_FIFO_STAT1, &fs1);
             st25r_read_reg(ST25R_REG_FIFO_STAT2, &fs2);
             size_t bytes = (size_t)fs1 | ((size_t)(fs2 >> 6) << 8);
-            if(bytes > sizeof(listener_rx_buf)) bytes = sizeof(listener_rx_buf);
-            if(bytes > 0) st25r_read_fifo(listener_rx_buf, bytes);
-            listener_rx_len = bytes;
+            uint8_t raw[64];
+            if(bytes > sizeof(raw)) bytes = sizeof(raw);
+            if(bytes > 0) st25r_read_fifo(raw, bytes);
+
+            size_t out = bytes;
+            if(listener_crypto_rx && bytes > 0) {
+                /* FIFO holds the raw bit stream: 8 data bits + encrypted
+                 * parity bit per symbol. Drop the parity bits - Flipper's
+                 * Crypto1 implementation works on plain 8-bit bytes. */
+                out = (bytes * 8) / 9;
+                if(out > sizeof(listener_rx_buf)) out = sizeof(listener_rx_buf);
+                for(size_t i = 0; i < out; i++) {
+                    uint8_t v = 0;
+                    size_t base = i * 9;
+                    for(size_t b = 0; b < 8; b++) {
+                        size_t p = base + b;
+                        v |= (uint8_t)(((raw[p >> 3] >> (p & 7)) & 1) << b);
+                    }
+                    listener_rx_buf[i] = v;
+                }
+            } else {
+                if(out > sizeof(listener_rx_buf)) out = sizeof(listener_rx_buf);
+                memcpy(listener_rx_buf, raw, out);
+            }
+            listener_rx_len = out;
             {
                 uint8_t tst = 0;
                 st25r_read_reg(0x21, &tst); /* PASSIVE_TARGET_STATUS */
@@ -1973,13 +2001,14 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                     diag_rx++;
                     FURI_LOG_I(
                         TAG,
-                        "LE rx n=%u %02X%02X%02X%02X tst=%02X",
-                        (unsigned)bytes,
-                        bytes > 0 ? listener_rx_buf[0] : 0,
-                        bytes > 1 ? listener_rx_buf[1] : 0,
-                        bytes > 2 ? listener_rx_buf[2] : 0,
-                        bytes > 3 ? listener_rx_buf[3] : 0,
-                        tst);
+                        "LE rx n=%u %02X%02X%02X%02X tst=%02X crypto=%d",
+                        (unsigned)out,
+                        out > 0 ? listener_rx_buf[0] : 0,
+                        out > 1 ? listener_rx_buf[1] : 0,
+                        out > 2 ? listener_rx_buf[2] : 0,
+                        out > 3 ? listener_rx_buf[3] : 0,
+                        tst,
+                        listener_crypto_rx ? 1 : 0);
                 }
             }
             return FuriHalNfcEventRxEnd;
@@ -2623,10 +2652,11 @@ FuriHalNfcError furi_hal_nfc_poller_rx(uint8_t* rx_data, size_t rx_data_size, si
 
 /* ──────────────────────────── Listener TX/RX ─────────────────────────────── */
 
-FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits) {
-    if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
-
-    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+/* Transmit one listener frame straight from the FIFO with the chip's own CRC
+ * and parity disabled. The caller decides the ISO14443A_NFC framing mode
+ * (normal 8-bit + chip parity, or no_tx_par 9-bit stream for Crypto1). */
+static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx_bits) {
+    {
         size_t tx_bytes = (tx_bits + 7) / 8;
         st25r_cmd(ST25R_CMD_CLEAR_FIFO);
         st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)((tx_bits / 8) >> 5));
@@ -2659,6 +2689,16 @@ FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits)
         }
         FURI_LOG_W(TAG, "LE tx TIMEOUT n=%u", (unsigned)tx_bytes);
         return FuriHalNfcErrorCommunicationTimeout;
+    }
+}
+
+FuriHalNfcError furi_hal_nfc_listener_tx(const uint8_t* tx_data, size_t tx_bits) {
+    if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
+
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        /* Standard frame: chip appends CRC-A parity for the 8 data bits. */
+        st25r_set_iso14443a_mode(0x00);
+        return st25r_listener_tx_frame(tx_data, tx_bits);
     }
 
     size_t tx_bytes = (tx_bits + 7) / 8;
@@ -3115,11 +3155,71 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_set_col_res_data(
     return FuriHalNfcErrorNone;
 }
 
+/* MIFARE Crypto1 framing: each data byte is followed by its (encrypted)
+ * parity bit, i.e. 9 bits per byte. The ST25R sends such a stream verbatim
+ * when ISO14443A_NFC.no_tx_par is set - this is the same trick the poller
+ * path uses via bit_buffer_write_bytes_with_parity(). The listener API hands
+ * us the data and the parity bits separately, so interleave them here.
+ * Returns the number of bits in the packed stream. */
+static size_t
+    st25r_pack_with_parity(const uint8_t* data, const uint8_t* parity, size_t bits, uint8_t* out) {
+    if(bits == 0) return 0;
+    if((bits % 8) != 0) {
+        /* Sub-byte frame (ACK/NAK before authentication): no parity bits. */
+        memcpy(out, data, (bits + 7) / 8);
+        return bits;
+    }
+
+    size_t nbytes = bits / 8;
+    size_t out_bytes = (nbytes * 9 + 7) / 8;
+    memset(out, 0, out_bytes);
+
+    size_t pos = 0;
+    for(size_t i = 0; i < nbytes; i++) {
+        uint8_t byte = data[i];
+        for(size_t b = 0; b < 8; b++) {
+            if((byte >> b) & 1) out[pos >> 3] |= (uint8_t)(1u << (pos & 7));
+            pos++;
+        }
+        bool p = false;
+        if(parity) p = ((parity[i >> 3] >> (i & 7)) & 1) != 0;
+        if(p) out[pos >> 3] |= (uint8_t)(1u << (pos & 7));
+        pos++;
+    }
+    return pos;
+}
+
 FuriHalNfcError furi_hal_nfc_iso14443a_listener_tx_custom_parity(
     const uint8_t* tx_data,
     const uint8_t* tx_parity,
     size_t tx_bits) {
-    UNUSED(tx_parity);
+    if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
+
+    if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        /* Max classic frame: 16 data bytes + 2 CRC bytes = 18 bytes -> 21
+         * packed bytes. Keep a little headroom. */
+        uint8_t packed[32];
+        size_t packed_bits = st25r_pack_with_parity(tx_data, tx_parity, tx_bits, packed);
+        if(packed_bits == 0) return FuriHalNfcErrorNone;
+
+        st25r_set_iso14443a_mode(ST25R_ISO14443A_no_tx_par);
+        FuriHalNfcError error = st25r_listener_tx_frame(packed, packed_bits);
+
+        if(error == FuriHalNfcErrorNone && tx_bits >= 4 * 8) {
+            /* A full Crypto1 frame went out (the 4-byte Nt answer): the
+             * reader's next frames are encrypted, including their parity. */
+            uint8_t aux = 0;
+            if(st25r_read_reg(ST25R_REG_AUX, &aux)) {
+                st25r_write_reg(ST25R_REG_AUX, (uint8_t)(aux | 0x80)); /* no_crc_rx */
+            }
+            listener_crypto_rx = true;
+            st25r_set_iso14443a_mode(ST25R_ISO14443A_no_rx_par);
+        } else {
+            st25r_set_iso14443a_mode(0x00);
+        }
+        return error;
+    }
+
     /* PN532 computes parity internally */
     return furi_hal_nfc_listener_tx(tx_data, tx_bits);
 }
