@@ -225,11 +225,32 @@ static MfClassicListenerCommand
                 uint32_t ar_n = mf_classic_auth2_try(key_num, nt_num ^ cuid_v, ct, par, false, false);
                 uint32_t ar_np = mf_classic_auth2_try(key_num, nt_num, ct, par, false, false);
 
+                /* Brute-force oracle: which (key, convention) reproduces the
+                 * reader's Ar? Ar is derived from Nt alone, so a match names
+                 * both the key the reader used and the correct cipher
+                 * convention. */
+                static const uint64_t probe_keys[] = {
+                    0xFFFFFFFFFFFFULL,
+                    0xA0A1A2A3A4A5ULL,
+                    0xD3F7D3F7D3F7ULL,
+                    0x000000000000ULL,
+                };
+                int match = -1;
+                for(size_t ki = 0; ki < COUNT_OF(probe_keys) && match < 0; ki++) {
+                    for(int vi = 0; vi < 6 && match < 0; vi++) {
+                        uint32_t prime = (vi == 2 || vi == 3 || vi == 5) ? nt_num : (nt_num ^ cuid_v);
+                        bool step = (vi < 4);
+                        bool first = (vi == 1 || vi == 3);
+                        uint32_t ar = mf_classic_auth2_try(probe_keys[ki], prime, ct, par, step, first);
+                        if(ar == exp_ar) match = (int)(ki * 10 + (size_t)vi);
+                    }
+                }
+
                 FURI_LOG_I(
                     TAG,
                     "AUTH2 miss ct=%02X%02X%02X%02X%02X%02X%02X%02X "
                     "pt=%02X%02X%02X%02X%02X%02X%02X%02X "
-                    "ar=%08lX exp=%08lX k=%08lX%04lX nt=%08lX cuid=%08lX H=%d%d%d%d%d%d",
+                    "ar=%08lX exp=%08lX k=%08lX%04lX nt=%08lX cuid=%08lX match=%d H=%d%d%d%d%d%d",
                     ct[0], ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], ct[7],
                     pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7],
                     (unsigned long)ar_num,
@@ -238,6 +259,7 @@ static MfClassicListenerCommand
                     (unsigned long)(key_num & 0xFFFFFFFFULL),
                     (unsigned long)nt_num,
                     (unsigned long)iso14443_3a_get_cuid(instance->data->iso14443_3a_data),
+                    match,
                     (int)(ar_nt == exp_ar),
                     (int)(ar_ntf == exp_ar),
                     (int)(ar_p == exp_ar),
