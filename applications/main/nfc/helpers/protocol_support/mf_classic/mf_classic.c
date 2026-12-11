@@ -164,6 +164,18 @@ static void nfc_scene_read_success_on_enter_mf_classic(NfcApp* instance) { //-V5
         temp_str, "\e#%s\n", nfc_device_get_name(device, NfcDeviceNameTypeFull));
     furi_string_replace(temp_str, "Mifare", "MIFARE");
 
+    /* Keys could not be recovered: make it explicit that only the UID/ATQA/
+     * SAK were obtained, while still letting the user save and emulate the
+     * card at UID level (enough for readers that only check the UID). */
+    if(!mf_classic_is_card_read(data)) {
+        furi_string_cat_printf(
+            temp_str,
+            "\e#Keys not found\n"
+            "UID/ATQA/SAK saved only.\n"
+            "Data blocks unreadable.\n"
+            "Emulation will answer UID.\n");
+    }
+
     nfc_render_mf_classic_info(data, NfcProtocolFormatTypeShort, temp_str);
 
     widget_add_text_scroll_element(
