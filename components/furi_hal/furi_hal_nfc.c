@@ -460,6 +460,8 @@ static FuriHalNfcError pn532_status_to_error(uint8_t status) {
 #define ST25R_REG_RX_CONF1 0x0B
 #define ST25R_REG_RX_CONF2 0x0C
 #define ST25R_REG_ISO14443A_NFC 0x05
+#define ST25R_REG_PASSIVE_TARGET 0x08
+#define ST25R_REG_STREAM_MODE 0x09
 #define ST25R_ISO14443A_no_tx_par 0x80
 #define ST25R_ISO14443A_no_rx_par 0x40
 #define ST25R_ISO14443A_antcl 0x01
@@ -1797,7 +1799,7 @@ static void st25r_listener_enter(void) {
                                                      before any direct command */
     st25r_write_reg(ST25R_REG_MODE, 0x88);        /* target | ISO14443A 106k */
     st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
-    st25r_write_reg(0x09, 0x5C);                  /* PASSIVE_TARGET: fdel + ac_ap2p */
+    st25r_write_reg(ST25R_REG_PASSIVE_TARGET, 0x5C); /* 0x08: fdel(5)|ac_ap2p|212/424 */
     st25r_write_reg(0x0F, 0x02);                  /* MASK_RX_TIMER */
     st25r_write_reg(ST25R_REG_ISO14443A_NFC, 0x00);
     /* Receiver chain before arming the target logic - this is the order that
@@ -1807,6 +1809,22 @@ static void st25r_listener_enter(void) {
     st25r_write_reg(ST25R_REG_RX_CONF2, 0x2D);   /* AGC 6:3, dynamic squelch */
     st25r_write_reg(0x0D, 0x00);                 /* RX_CONF3: full gain */
     st25r_write_reg(0x0E, 0x00);                 /* RX_CONF4: no gain reduction */
+
+    /* Analog front end for passive target - mirrors upstream furi_hal_nfc_init().
+     * AUX_MOD is what enables LOAD MODULATION: without lm_ext/lm_dri the chip
+     * can receive but can never answer the reader. */
+    st25r_write_reg(0x00, 0x07);                 /* IO_CONF1: MCU CLK off */
+    st25r_write_reg(0x01, 0x80);                 /* IO_CONF2: 3V supply, MISO PD off */
+    st25r_write_reg(0x28, 0x00);                 /* TX_DRIVER: 1 ohm */
+    st25r_write_spaceb(0x2A, 0x80);              /* RES_AM_MOD: fa3_f */
+    st25r_write_reg(0x29, 0x0F);                 /* PT_MOD: min RFO res in mod state */
+    st25r_write_spaceb(0x05, 0x40);              /* EMD_SUP_CONF: rx_start_emv */
+    st25r_write_spaceb(0x28, 0x30);              /* AUX_MOD: lm_ext | lm_dri */
+    st25r_write_reg(0x2A, 0x11);                 /* FIELD_THRESHOLD_ACTV: 105 mV */
+    st25r_write_reg(0x2B, 0x00);                 /* FIELD_THRESHOLD_DEACTV: 75 mV */
+    st25r_write_reg(0x26, 0x82);                 /* ANT_TUNE_A */
+    st25r_write_reg(0x27, 0x82);                 /* ANT_TUNE_B */
+
     st25r_cmd(ST25R_CMD_STOP);
     (void)st25r_irq_read();                       /* clear pending */
     st25r_irq_mask(~(uint32_t)(
@@ -1820,7 +1838,7 @@ static void st25r_listener_enter(void) {
         uint8_t mode = 0, opc = 0, pt = 0, mrt = 0, st = 0, aux = 0;
         st25r_read_reg(ST25R_REG_MODE, &mode);
         st25r_read_reg(ST25R_REG_OP_CTRL, &opc);
-        st25r_read_reg(0x09, &pt);
+        st25r_read_reg(ST25R_REG_PASSIVE_TARGET, &pt);
         st25r_read_reg(0x0F, &mrt);
         st25r_read_reg(0x21, &st);
         st25r_read_reg(0x0A, &aux);
@@ -1840,7 +1858,13 @@ static void st25r_listener_load_pta(void) {
     memcpy(pt, listener_uid, n);
     pt[10] = listener_atqa[0];
     pt[11] = listener_atqa[1];
-    pt[12] = listener_sak & ~0x04;
+    /* PTA memory layout (upstream iso14443a listener_set_col_res_data):
+     *   [0..9]  UID, [10..11] ATQA, [12] SAK CL1, [13] SAK CL2, [14] SAK CL3.
+     * For a 7-byte UID the CL1 answer must advertise cascade (SAK=0x04);
+     * otherwise the reader receives 0x88+3 UID bytes+BCC from the automatic
+     * anticollision and then a SAK that says "last cascade level" - the two
+     * contradict each other and the reader drops the target. */
+    pt[12] = (listener_uid_len == 4) ? (listener_sak & ~0x04) : 0x04;
     pt[13] = listener_sak & ~0x04;
     pt[14] = listener_sak & ~0x04;
     FURI_LOG_I(
@@ -1856,6 +1880,23 @@ static void st25r_listener_load_pta(void) {
         listener_uid[3]);
 
     st25r_pta_write(pt);
+
+    {
+        uint8_t tx[16] = {0xBF}; /* PT_MEM_READ */
+        uint8_t rx[16] = {0};
+        furi_hal_spi_acquire(&st25r_spi_handle);
+        furi_hal_spi_bus_trx(&st25r_spi_handle, tx, rx, sizeof(tx), 100);
+        furi_hal_spi_release(&st25r_spi_handle);
+        uint8_t aux = 0;
+        st25r_read_reg(0x0A, &aux);
+        FURI_LOG_I(
+            TAG,
+            "LE pta aux=%02X raw=%02X%02X%02X%02X%02X%02X%02X%02X"
+            " expect=%02X%02X%02X%02X%02X%02X%02X%02X",
+            aux,
+            rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7],
+            pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]);
+    }
 }
 
 static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
@@ -1873,6 +1914,15 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
         uint32_t irq = st25r_irq_read();          /* read clears the bits */
         {
             static uint32_t diag_poll = 0;
+            {
+                static uint8_t last_st = 0xFF;
+                uint8_t stc = 0;
+                st25r_read_reg(0x21, &stc);
+                if(stc != last_st) {
+                    last_st = stc;
+                    FURI_LOG_I(TAG, "LE state=%02X", stc);
+                }
+            }
             if((diag_poll % 500) == 0 && diag_poll < 10000) {
                 uint8_t stt = 0, ad = 0;
                 st25r_read_reg(0x21, &stt);
