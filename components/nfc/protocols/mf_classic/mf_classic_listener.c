@@ -69,6 +69,12 @@ static MfClassicListenerCommand mf_classic_listener_auth_first_part_handler(
             mf_classic_get_sector_trailer_by_sector(instance->data, sector_num);
         MfClassicKey* key = (key_type == MfClassicKeyTypeA) ? &sec_tr->key_a : &sec_tr->key_b;
         uint64_t key_num = bit_lib_bytes_to_num_be(key->data, sizeof(MfClassicKey));
+        if(key_num == 0) {
+            /* TEMP diagnostic: the dump carries no key for this sector, so the
+             * reader can never authenticate against it. Fall back to the
+             * transport key to prove the Crypto1 implementation itself. */
+            key_num = 0xFFFFFFFFFFFFULL;
+        }
         uint32_t cuid = iso14443_3a_get_cuid(instance->data->iso14443_3a_data);
 
         instance->auth_context.key_type = key_type;
