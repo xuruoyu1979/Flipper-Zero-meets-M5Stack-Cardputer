@@ -1793,17 +1793,20 @@ static void st25r_listener_enter(void) {
     furi_delay_ms(5);
     st25r_write_reg(ST25R_REG_IO_CONF2, 0x80);    /* 3.3 V supply */
     st25r_write_reg(ST25R_REG_OP_CTRL, 0xC3);     /* en | rx_en | efd auto */
+    furi_delay_ms(10);                            /* oscillator must settle
+                                                     before any direct command */
     st25r_write_reg(ST25R_REG_MODE, 0x88);        /* target | ISO14443A 106k */
     st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
     st25r_write_reg(0x09, 0x5C);                  /* PASSIVE_TARGET: fdel + ac_ap2p */
     st25r_write_reg(0x0F, 0x02);                  /* MASK_RX_TIMER */
     st25r_write_reg(ST25R_REG_ISO14443A_NFC, 0x00);
+    /* Receiver chain before arming the target logic - this is the order that
+     * did report the reader field (AUX_DISPLAY efd=1). Writing RX_CONF after
+     * GOTO_SENSE left the receiver off (efd=0, rx=0). */
     st25r_write_reg(ST25R_REG_RX_CONF1, 0x08);   /* 1st stage zero 600 kHz */
     st25r_write_reg(ST25R_REG_RX_CONF2, 0x2D);   /* AGC 6:3, dynamic squelch */
     st25r_write_reg(0x0D, 0x00);                 /* RX_CONF3: full gain */
     st25r_write_reg(0x0E, 0x00);                 /* RX_CONF4: no gain reduction */
-    st25r_write_spaceb(0x0C, 0x51);              /* CORR_CONF1: s0|s4|s6 */
-    st25r_write_spaceb(0x0D, 0x00);              /* CORR_CONF2 */
     st25r_cmd(ST25R_CMD_STOP);
     (void)st25r_irq_read();                       /* clear pending */
     st25r_irq_mask(~(uint32_t)(
@@ -1811,6 +1814,21 @@ static void st25r_listener_enter(void) {
         ST25R_IRQ_CRC | ST25R_IRQ_ERR1 | ST25R_IRQ_ERR2 | ST25R_IRQ_RXE_PTA |
         ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X));
     st25r_cmd(ST25R_CMD_GOTO_SENSE);
+    furi_delay_ms(10);
+
+    {
+        uint8_t mode = 0, opc = 0, pt = 0, mrt = 0, st = 0, aux = 0;
+        st25r_read_reg(ST25R_REG_MODE, &mode);
+        st25r_read_reg(ST25R_REG_OP_CTRL, &opc);
+        st25r_read_reg(0x09, &pt);
+        st25r_read_reg(0x0F, &mrt);
+        st25r_read_reg(0x21, &st);
+        st25r_read_reg(0x0A, &aux);
+        FURI_LOG_I(
+            TAG,
+            "LE cfg mode=%02X opc=%02X pt=%02X mrt=%02X st=%02X aux=%02X",
+            mode, opc, pt, mrt, st, aux);
+    }
     FURI_LOG_I(TAG, "LE enter");
 }
 
@@ -1853,6 +1871,24 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
         if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
 
         uint32_t irq = st25r_irq_read();          /* read clears the bits */
+        {
+            static uint32_t diag_poll = 0;
+            if((diag_poll % 500) == 0 && diag_poll < 10000) {
+                uint8_t stt = 0, ad = 0;
+                st25r_read_reg(0x21, &stt);
+                st25r_read_reg(0x31, &ad);
+                FURI_LOG_I(
+                    TAG,
+                    "LE poll irq=%08X st=%02X ad=%02X (efd=%d osc=%d rx=%d)",
+                    (unsigned)irq,
+                    stt,
+                    ad,
+                    (ad >> 6) & 1,
+                    (ad >> 4) & 1,
+                    (ad >> 3) & 1);
+            }
+            diag_poll++;
+        }
         {
             static uint8_t diag_irq = 0;
             if(irq && diag_irq < 12) {
