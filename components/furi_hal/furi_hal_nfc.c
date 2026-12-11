@@ -186,6 +186,23 @@ static bool listener_configured = false;   /* TgInitAsTarget params cached */
 static bool listener_activated = false;    /* PN532 target mode active (reader present) */
 
 /* Listener RX buffer: stores data from TgInitAsTarget or TgGetData responses */
+/* Diagnostic logging in the listener path must stay OFF: every FURI_LOG_I
+ * busy-waits the ROM UART at ~87 us per character, i.e. ~3.5 ms for a short
+ * line. MIFARE Classic expects the card answer within the ISO14443-A FDT
+ * (86.4 us), so logging a frame is enough to make authentication fail. Set
+ * to 1 only when a failed exchange needs to be inspected. */
+#define NFC_LISTENER_DIAG 0
+
+/* Cheap per-session counters + last frame snapshot. These are updated with a
+ * memcpy in the hot path and printed once when the listener goes idle. */
+static uint32_t listener_rx_count = 0;
+static uint32_t listener_auth_count = 0;
+static uint32_t listener_tx_count = 0;
+static uint8_t listener_last_rx[8];
+static uint8_t listener_last_rx_len = 0;
+static uint8_t listener_last_tx[8];
+static uint8_t listener_last_tx_len = 0;
+
 /* Set once the passive target has sent its first Crypto1 frame: from then on
  * the reader's frames carry an encrypted parity bit, so the chip must hand us
  * the raw 9-bit stream (ISO14443A_NFC.no_rx_par) and skip its CRC check. */
@@ -1798,6 +1815,11 @@ static void st25r_pta_write(const uint8_t* values) {
 
 static void st25r_listener_enter(void) {
     listener_crypto_rx = false;
+    listener_rx_count = 0;
+    listener_auth_count = 0;
+    listener_tx_count = 0;
+    listener_last_rx_len = 0;
+    listener_last_tx_len = 0;
     st25r_cmd(0xC1);                              /* SET_DEFAULT */
     furi_delay_ms(5);
     st25r_write_reg(ST25R_REG_IO_CONF2, 0x80);    /* 3.3 V supply */
@@ -1841,6 +1863,7 @@ static void st25r_listener_enter(void) {
     st25r_cmd(ST25R_CMD_GOTO_SENSE);
     furi_delay_ms(10);
 
+#if NFC_LISTENER_DIAG
     {
         uint8_t mode = 0, opc = 0, pt = 0, mrt = 0, st = 0, aux = 0;
         st25r_read_reg(ST25R_REG_MODE, &mode);
@@ -1855,6 +1878,7 @@ static void st25r_listener_enter(void) {
             mode, opc, pt, mrt, st, aux);
     }
     FURI_LOG_I(TAG, "LE enter");
+#endif
 }
 
 
@@ -1874,6 +1898,7 @@ static void st25r_listener_load_pta(void) {
     pt[12] = (listener_uid_len == 4) ? (listener_sak & ~0x04) : 0x04;
     pt[13] = listener_sak & ~0x04;
     pt[14] = listener_sak & ~0x04;
+#if NFC_LISTENER_DIAG
     FURI_LOG_I(
         TAG,
         "LE want len=%u atqa=%02X%02X sak=%02X uid=%02X%02X%02X%02X",
@@ -1885,9 +1910,11 @@ static void st25r_listener_load_pta(void) {
         listener_uid[1],
         listener_uid[2],
         listener_uid[3]);
+#endif
 
     st25r_pta_write(pt);
 
+#if NFC_LISTENER_DIAG
     {
         uint8_t tx[16] = {0xBF}; /* PT_MEM_READ */
         uint8_t rx[16] = {0};
@@ -1904,6 +1931,28 @@ static void st25r_listener_load_pta(void) {
             rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7],
             pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]);
     }
+#endif
+}
+
+/* One compact line per emulation session, printed only after the listener goes
+ * idle - never inside the FDT window. */
+static void st25r_listener_trace_dump(const char* why) {
+    if(listener_rx_count == 0 && listener_tx_count == 0) return;
+    FURI_LOG_I(
+        TAG,
+        "LE %s rx=%u auth=%u tx=%u rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
+        why,
+        (unsigned)listener_rx_count,
+        (unsigned)listener_auth_count,
+        (unsigned)listener_tx_count,
+        listener_last_rx_len > 0 ? listener_last_rx[0] : 0,
+        listener_last_rx_len > 1 ? listener_last_rx[1] : 0,
+        listener_last_rx_len > 2 ? listener_last_rx[2] : 0,
+        listener_last_rx_len > 3 ? listener_last_rx[3] : 0,
+        listener_last_tx_len > 0 ? listener_last_tx[0] : 0,
+        listener_last_tx_len > 1 ? listener_last_tx[1] : 0,
+        listener_last_tx_len > 2 ? listener_last_tx[2] : 0,
+        listener_last_tx_len > 3 ? listener_last_tx[3] : 0);
 }
 
 static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
@@ -1914,54 +1963,29 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
     }
 
     const bool forever = (timeout_ms == FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-    uint32_t waited = 0;
+    uint64_t waited_us = 0;
     for(;;) {
         if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
 
         uint32_t irq = st25r_irq_read();          /* read clears the bits */
+
+#if NFC_LISTENER_DIAG
         {
-            static uint32_t diag_poll = 0;
-            {
-                static uint8_t last_st = 0xFF;
-                uint8_t stc = 0;
-                st25r_read_reg(0x21, &stc);
-                if(stc != last_st) {
-                    last_st = stc;
-                    FURI_LOG_I(TAG, "LE state=%02X", stc);
-                }
+            static uint8_t last_st = 0xFF;
+            uint8_t stc = 0;
+            st25r_read_reg(ST25R_REG_PASSIVE_TARGET_STATUS, &stc);
+            if(stc != last_st) {
+                last_st = stc;
+                FURI_LOG_I(TAG, "LE state=%02X", stc);
             }
-            if((diag_poll % 500) == 0 && diag_poll < 10000) {
-                uint8_t stt = 0, ad = 0;
-                st25r_read_reg(0x21, &stt);
-                st25r_read_reg(0x31, &ad);
-                FURI_LOG_I(
-                    TAG,
-                    "LE poll irq=%08X st=%02X ad=%02X (efd=%d osc=%d rx=%d)",
-                    (unsigned)irq,
-                    stt,
-                    ad,
-                    (ad >> 6) & 1,
-                    (ad >> 4) & 1,
-                    (ad >> 3) & 1);
-            }
-            diag_poll++;
+            if(irq) FURI_LOG_I(TAG, "LE irq=%08X", (unsigned)irq);
         }
-        {
-            static uint8_t diag_irq = 0;
-            if(irq && diag_irq < 12) {
-                diag_irq++;
-                FURI_LOG_I(TAG, "LE irq=%08X", (unsigned)irq);
-            }
-        }
+#endif
+
         if(irq & ST25R_IRQ_RXE_PTA) {
             /* The chip answered this frame by itself (REQA/WUPA and the
              * anticollision SELs). Delivering it to the app would make the
              * host transmit a second answer on top of the automatic one. */
-            static uint8_t diag_pta = 0;
-            if(diag_pta < 8) {
-                diag_pta++;
-                FURI_LOG_I(TAG, "LE auto-answer");
-            }
         }
         if(irq & ST25R_IRQ_RXE) {
             uint8_t fs1 = 0, fs2 = 0;
@@ -1993,34 +2017,45 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
                 memcpy(listener_rx_buf, raw, out);
             }
             listener_rx_len = out;
+
+            listener_rx_count++;
+            if(out >= 2 && (listener_rx_buf[0] == 0x60 || listener_rx_buf[0] == 0x61)) {
+                listener_auth_count++;
+            }
+            listener_last_rx_len = (out > sizeof(listener_last_rx)) ? sizeof(listener_last_rx) :
+                                                                     (uint8_t)out;
+            if(listener_last_rx_len) {
+                memcpy(listener_last_rx, listener_rx_buf, listener_last_rx_len);
+            }
+
+#if NFC_LISTENER_DIAG
             {
                 uint8_t tst = 0;
-                st25r_read_reg(0x21, &tst); /* PASSIVE_TARGET_STATUS */
-                static uint8_t diag_rx = 0;
-                if(diag_rx < 12) {
-                    diag_rx++;
-                    FURI_LOG_I(
-                        TAG,
-                        "LE rx n=%u %02X%02X%02X%02X tst=%02X crypto=%d",
-                        (unsigned)out,
-                        out > 0 ? listener_rx_buf[0] : 0,
-                        out > 1 ? listener_rx_buf[1] : 0,
-                        out > 2 ? listener_rx_buf[2] : 0,
-                        out > 3 ? listener_rx_buf[3] : 0,
-                        tst,
-                        listener_crypto_rx ? 1 : 0);
-                }
+                st25r_read_reg(ST25R_REG_PASSIVE_TARGET_STATUS, &tst);
+                FURI_LOG_I(
+                    TAG,
+                    "LE rx n=%u %02X%02X%02X%02X tst=%02X crypto=%d",
+                    (unsigned)out,
+                    out > 0 ? listener_rx_buf[0] : 0,
+                    out > 1 ? listener_rx_buf[1] : 0,
+                    out > 2 ? listener_rx_buf[2] : 0,
+                    out > 3 ? listener_rx_buf[3] : 0,
+                    tst,
+                    listener_crypto_rx ? 1 : 0);
             }
+#endif
             return FuriHalNfcEventRxEnd;
         }
         if(irq & ST25R_IRQ_NRE) return FuriHalNfcEventTimeout;
         if(irq & (ST25R_IRQ_WU_A | ST25R_IRQ_WU_A_X)) return FuriHalNfcEventListenerActive;
 
         if(!forever) {
-            if(waited >= timeout_ms) return FuriHalNfcEventTimeout;
-            waited++;
+            if(waited_us >= (uint64_t)timeout_ms * 1000ULL) return FuriHalNfcEventTimeout;
+            waited_us += 25;
         }
-        furi_delay_ms(1);
+        /* The card must answer within the ISO14443-A FDT (~86 us). A 1 ms
+         * poll delay put the answer way outside the reader's window. */
+        furi_delay_us(25);
     }
 }
 
@@ -2668,9 +2703,15 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
         st25r_cmd(ST25R_CMD_TX_NO_CRC);
         for(int i = 0; i < 20; i++) {
             if(st25r_irq_read() & ST25R_IRQ_TXE) {
-                static uint8_t diag_tx = 0;
-                if(diag_tx < 16) {
-                    diag_tx++;
+                listener_tx_count++;
+                listener_last_tx_len = (tx_bytes > sizeof(listener_last_tx)) ?
+                                           sizeof(listener_last_tx) :
+                                           (uint8_t)tx_bytes;
+                if(listener_last_tx_len) {
+                    memcpy(listener_last_tx, tx_data, listener_last_tx_len);
+                }
+#if NFC_LISTENER_DIAG
+                {
                     uint8_t tst = 0;
                     st25r_read_reg(ST25R_REG_PASSIVE_TARGET_STATUS, &tst);
                     FURI_LOG_I(
@@ -2683,9 +2724,10 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
                         tx_bytes > 3 ? tx_data[3] : 0,
                         tst);
                 }
+#endif
                 return FuriHalNfcErrorNone;
             }
-            furi_delay_ms(1);
+            furi_delay_us(50);
         }
         FURI_LOG_W(TAG, "LE tx TIMEOUT n=%u", (unsigned)tx_bytes);
         return FuriHalNfcErrorCommunicationTimeout;
@@ -2752,6 +2794,7 @@ FuriHalNfcError furi_hal_nfc_listener_rx(uint8_t* rx_data, size_t rx_data_size, 
 
 FuriHalNfcError furi_hal_nfc_listener_sleep(void) {
     if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_listener_trace_dump("sleep");
         st25r_cmd(0xCE); /* GOTO_SLEEP */
         listener_activated = false;
         listener_rx_len = 0;
@@ -2765,6 +2808,7 @@ FuriHalNfcError furi_hal_nfc_listener_sleep(void) {
 
 FuriHalNfcError furi_hal_nfc_listener_idle(void) {
     if(nfc_backend == NfcBackendSt25r3916Spi || nfc_backend == NfcBackendSt25r3916I2c) {
+        st25r_listener_trace_dump("idle");
         st25r_cmd(ST25R_CMD_GOTO_SENSE);
         listener_activated = false;
         listener_rx_len = 0;
