@@ -538,7 +538,9 @@ static FuriHalSpiBusHandle st25r_spi_handle = {
     .cs = &st25r_spi_cs,
     .device = NULL,
     .initialized = false,
-    .frequency_hz = 8 * 1000 * 1000,
+/* 2 MHz was the known-good value. 8 MHz made card reads fail with "card
+ * lost" - the flex cable to the cap does not carry it reliably. */
+    .frequency_hz = 2 * 1000 * 1000,
     .mode = 1,
 };
 
@@ -637,6 +639,7 @@ static bool st25r_read_fifo(uint8_t* data, size_t len) {
 }
 
 static void st25r_init(void) {
+    st25r_iso14443a_mode_cache = 0xFF;
     st25r_cmd(ST25R_CMD_SET_DEFAULT);
     furi_delay_ms(5);
     st25r_write_reg(ST25R_REG_IO_CONF2, 0x80); /* 3.3V supply */
