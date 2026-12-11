@@ -195,7 +195,11 @@ void crypto1_encrypt_parity(Crypto1* crypto, const BitBuffer* buff, BitBuffer* o
         /* Keystream bit for the parity position, encrypted with the plaintext
          * parity, then folded into the LFSR like any other bit on the air. */
         bool par = ((crypto1_filter(crypto->odd) ^ nfc_util_odd_parity8(plain[i])) & 0x01) != 0;
-        crypto1_bit(crypto, par, 0);
+        /* Feed the transmitted (encrypted) parity with is_encrypted = 1: the
+         * filter output is mixed in, which makes the LFSR advance exactly as
+         * it would over the plaintext parity bit. Feeding it with 0 would add
+         * one keystream bit per byte and desynchronise the cipher. */
+        crypto1_bit(crypto, par, 1);
         bit_buffer_set_byte_with_parity(out, i, cipher, par);
     }
 }

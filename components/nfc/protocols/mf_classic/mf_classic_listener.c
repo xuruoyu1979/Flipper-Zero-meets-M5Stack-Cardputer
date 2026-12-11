@@ -141,6 +141,7 @@ static MfClassicListenerCommand
         /* The reader answers with {Nr_enc, Ar_enc}, 9 bits per byte (data +
          * encrypted parity). Decrypt over all nine bits; feeding only the data
          * bits desynchronises the keystream and the reader rejects At. */
+        Crypto1 crypto_snapshot = *instance->crypto;
         crypto1_decrypt_parity(instance->crypto, buff, instance->rx_plain_buffer);
         bit_buffer_write_bytes_mid(
             instance->rx_plain_buffer, instance->auth_context.nr.data, 0, sizeof(MfClassicNr));
@@ -169,14 +170,46 @@ static MfClassicListenerCommand
                 diag_auth2++;
                 const uint8_t* ct = bit_buffer_get_data(buff);
                 const uint8_t* pt = bit_buffer_get_data(instance->rx_plain_buffer);
+                const uint8_t* par = bit_buffer_get_parity(buff);
+
+                /* Second hypothesis: the radio may pack the parity bit before
+                 * the eight data bits of each symbol instead of after them.
+                 * Decrypt with a copy of the pre-frame state and report the Ar
+                 * it produces - if it matches, that is the real layout. */
+                uint32_t ar_alt = 0;
+                {
+                    Crypto1 probe = crypto_snapshot;
+                    uint8_t dec[8] = {0};
+                    for(size_t i = 0; i < 8; i++) {
+                        crypto1_bit(&probe, (par[i >> 3] >> (i & 7)) & 1, 1);
+                        for(size_t j = 0; j < 8; j++) {
+                            dec[i] |= (uint8_t)(crypto1_bit(&probe, (ct[i] >> j) & 1, 1) << j);
+                        }
+                    }
+                    ar_alt = ((uint32_t)dec[4] << 24) | ((uint32_t)dec[5] << 16) |
+                             ((uint32_t)dec[6] << 8) | dec[7];
+                }
+
+                uint8_t sector_num = mf_classic_get_sector_by_block(instance->auth_context.block_num);
+                MfClassicSectorTrailer* tr =
+                    mf_classic_get_sector_trailer_by_sector(instance->data, sector_num);
+                const uint8_t* key = (instance->auth_context.key_type == MfClassicKeyTypeA) ?
+                                         tr->key_a.data :
+                                         tr->key_b.data;
+
                 FURI_LOG_I(
                     TAG,
                     "AUTH2 miss ct=%02X%02X%02X%02X%02X%02X%02X%02X "
-                    "pt=%02X%02X%02X%02X%02X%02X%02X%02X ar=%08lX exp=%08lX",
+                    "pt=%02X%02X%02X%02X%02X%02X%02X%02X ar=%08lX arF=%08lX exp=%08lX "
+                    "key=%02X%02X%02X%02X%02X%02X nt=%08lX cuid=%08lX",
                     ct[0], ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], ct[7],
                     pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7],
                     ar_num,
-                    crypto1_prng_successor(nt_num, 64));
+                    ar_alt,
+                    crypto1_prng_successor(nt_num, 64),
+                    key[0], key[1], key[2], key[3], key[4], key[5],
+                    nt_num,
+                    iso14443_3a_get_cuid(instance->data->iso14443_3a_data));
             }
             command = MfClassicListenerCommandSleep;
             break;
