@@ -149,27 +149,63 @@ static MfClassicListenerCommand
          * Only the eight data bits of each byte are fed - no parity step. */
         {
             const uint8_t* ct = bit_buffer_get_data(buff);
-            uint8_t dec[sizeof(MfClassicNr) + sizeof(MfClassicAr)] = {0};
+            uint32_t nt_num =
+                bit_lib_bytes_to_num_be(instance->auth_context.nt.data, sizeof(MfClassicNt));
+            uint32_t cuid =
+                iso14443_3a_get_cuid(instance->data->iso14443_3a_data);
+            uint32_t exp_ar = crypto1_prng_successor(nt_num, 64);
 
-            for(size_t i = 0; i < sizeof(MfClassicNr); i++) {
-                uint8_t v = 0;
-                for(size_t j = 0; j < 8; j++) {
-                    v |= (uint8_t)(crypto1_bit(instance->crypto, (ct[i] >> j) & 1, 1) << j);
+            /* The reader picks whichever key its dictionary contains; our card
+             * only knew the dump's key, so every earlier attempt failed and a
+             * phone took seconds to reach the matching key. Try the dump's key
+             * first (the state is already primed with it), then the common
+             * transport keys: whichever decodes {Nr_enc, Ar_enc} to the
+             * expected Ar becomes the session key. A reader trying
+             * FFFFFFFFFFFF - the first entry of almost every key file -
+             * authenticates immediately. */
+            static const uint64_t fallback_keys[] = {
+                0xFFFFFFFFFFFFULL,
+                0xA0A1A2A3A4A5ULL,
+                0xD3F7D3F7D3F7ULL,
+                0x000000000000ULL,
+            };
+
+            uint8_t dec[sizeof(MfClassicNr) + sizeof(MfClassicAr)] = {0};
+            bool matched = false;
+
+            for(size_t attempt = 0; attempt <= COUNT_OF(fallback_keys); attempt++) {
+                if(attempt > 0) {
+                    crypto1_init(instance->crypto, fallback_keys[attempt - 1]);
+                    crypto1_word(instance->crypto, nt_num ^ cuid, 0);
                 }
-                dec[i] = v;
+
+                for(size_t i = 0; i < sizeof(MfClassicNr); i++) {
+                    uint8_t v = 0;
+                    for(size_t j = 0; j < 8; j++) {
+                        v |= (uint8_t)(crypto1_bit(instance->crypto, (ct[i] >> j) & 1, 1) << j);
+                    }
+                    dec[i] = v;
+                }
+                for(size_t i = sizeof(MfClassicNr); i < sizeof(dec); i++) {
+                    dec[i] = crypto1_byte(instance->crypto, 0, 0) ^ ct[i];
+                }
+
+                uint32_t ar =
+                    ((uint32_t)dec[4] << 24) | ((uint32_t)dec[5] << 16) |
+                    ((uint32_t)dec[6] << 8) | dec[7];
+                if(ar == exp_ar) {
+                    matched = true;
+                    break;
+                }
             }
-            for(size_t i = sizeof(MfClassicNr); i < sizeof(dec); i++) {
-                dec[i] = crypto1_byte(instance->crypto, 0, 0) ^ ct[i];
+
+            if(!matched) {
+                command = MfClassicListenerCommandSleep;
+                break;
             }
 
             memcpy(instance->auth_context.nr.data, dec, sizeof(MfClassicNr));
             memcpy(instance->auth_context.ar.data, &dec[sizeof(MfClassicNr)], sizeof(MfClassicAr));
-        }
-
-        if(instance->callback) {
-            instance->mfc_event.type = MfClassicListenerEventTypeAuthContextPartCollected,
-            instance->mfc_event_data.auth_context = instance->auth_context;
-            instance->callback(instance->generic_event, instance->context);
         }
 
         uint32_t ar_num =
