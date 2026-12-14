@@ -1852,6 +1852,13 @@ static FuriHalNfcEvent pn532_type4_ndef_emulate(void) {
 #define ST25R_IRQ_WU_A      0x01000000u
 #define ST25R_IRQ_WU_A_X    0x02000000u
 
+/* The ST25R3916 IRQ line is active low. Reading the GPIO is a single register
+ * load, while st25r_irq_read() is a whole SPI transaction - checking the pin
+ * first keeps the listener poll loop cheap and cuts detection latency. */
+static inline bool st25r_irq_asserted(void) {
+    return gpio_get_level((gpio_num_t)ST25R_SPI_IRQ_PIN) == 0;
+}
+
 static uint32_t st25r_irq_read(void) {
     uint8_t b[4] = {0, 0, 0, 0};
     /* Four consecutive interrupt registers -> one transaction. */
@@ -2046,6 +2053,24 @@ static FuriHalNfcEvent st25r_listener_wait(uint32_t timeout_ms) {
     TickType_t last_yield = xTaskGetTickCount();
     for(;;) {
         if(nfc_listener_abort_requested()) return FuriHalNfcEventAbortRequest;
+
+        if(!st25r_irq_asserted()) {
+            /* Keep the loop cheap: no SPI transaction until the chip pulls
+             * its IRQ line low. */
+            if(!forever) {
+                if(waited_us >= (uint64_t)timeout_ms * 1000ULL) return FuriHalNfcEventTimeout;
+                waited_us += 25;
+            }
+            quiet_polls++;
+            if(quiet_polls > 2000 && (xTaskGetTickCount() - last_yield) >= pdMS_TO_TICKS(500)) {
+                last_yield = xTaskGetTickCount();
+                quiet_polls = 0;
+                furi_delay_ms(1);
+            } else {
+                furi_delay_us(25);
+            }
+            continue;
+        }
 
         uint32_t irq = st25r_irq_read();          /* read clears the bits */
 
@@ -2834,7 +2859,11 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
         if(listener_rx_us && listener_txcmd_us > listener_rx_us) {
             listener_last_dc_us = (uint32_t)(listener_txcmd_us - listener_rx_us);
         }
-        for(int i = 0; i < 20; i++) {
+        for(int i = 0; i < 400; i++) {
+            if(!st25r_irq_asserted()) {
+                furi_delay_us(5);
+                continue;
+            }
             if(st25r_irq_read() & ST25R_IRQ_TXE) {
                 listener_tx_us = esp_timer_get_time();
                 listener_tx_count++;
@@ -2874,7 +2903,7 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
 #endif
                 return FuriHalNfcErrorNone;
             }
-            furi_delay_us(50);
+            furi_delay_us(5);
         }
         FURI_LOG_W(TAG, "LE tx TIMEOUT n=%u", (unsigned)tx_bytes);
         return FuriHalNfcErrorCommunicationTimeout;
