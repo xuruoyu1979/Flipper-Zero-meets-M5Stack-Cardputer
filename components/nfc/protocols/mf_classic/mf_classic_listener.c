@@ -130,6 +130,23 @@ static MfClassicListenerCommand
     return command;
 }
 
+/* The poller's proven convention: advance the LFSR with a zero input and XOR
+ * the produced keystream with the ciphertext. It reads real cards correctly,
+ * so evaluate it here as well - for the card side the roles are simply
+ * mirrored. */
+static uint32_t mf_classic_auth2_try_zero(uint64_t key, uint32_t prime_in, const uint8_t* ct) {
+    Crypto1 c;
+    crypto1_init(&c, key);
+    crypto1_word(&c, prime_in, 0);
+
+    uint8_t dec[8];
+    for(size_t i = 0; i < 8; i++) {
+        dec[i] = crypto1_byte(&c, 0, 0) ^ ct[i];
+    }
+    return ((uint32_t)dec[4] << 24) | ((uint32_t)dec[5] << 16) | ((uint32_t)dec[6] << 8) |
+           dec[7];
+}
+
 /* Diagnostic: evaluate the four plausible card-side Crypto1 conventions and
  * report which one reproduces the reader's Ar. Used only after a failure, so
  * the cost is irrelevant. */
@@ -241,6 +258,12 @@ static MfClassicListenerCommand
                         bool first = (vi == 1 || vi == 3);
                         uint32_t ar = mf_classic_auth2_try(probe_keys[ki], prime, ct, par, step, first);
                         if(ar == exp_ar) match = (int)(ki * 10 + (size_t)vi);
+                    }
+                    for(int vi = 6; vi < 8 && match < 0; vi++) {
+                        uint32_t prime = (vi == 7) ? nt_num : (nt_num ^ cuid_v);
+                        if(mf_classic_auth2_try_zero(probe_keys[ki], prime, ct) == exp_ar) {
+                            match = (int)(ki * 10 + (size_t)vi);
+                        }
                     }
                 }
 
