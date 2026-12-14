@@ -538,10 +538,10 @@ static FuriHalSpiBusHandle st25r_spi_handle = {
     .cs = &st25r_spi_cs,
     .device = NULL,
     .initialized = false,
-/* 8 MHz made card reads fail ("card lost"), 2 MHz is the safe floor. 4 MHz
- * halves every transaction in the listener answer path while staying inside
- * what the flex cable carries reliably. */
-    .frequency_hz = 4 * 1000 * 1000,
+/* Both 8 MHz and 4 MHz corrupt received frames on this flex cable (reads
+ * report "card lost", emulated authentication stops completing). 2 MHz is the
+ * highest rate verified to work in both directions. */
+    .frequency_hz = 2 * 1000 * 1000,
     .mode = 1,
 };
 
