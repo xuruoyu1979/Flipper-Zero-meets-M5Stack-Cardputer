@@ -3408,9 +3408,13 @@ FuriHalNfcError furi_hal_nfc_iso14443a_listener_tx_custom_parity(
 
         st25r_set_iso14443a_mode(ST25R_ISO14443A_no_tx_par);
         FuriHalNfcError error = st25r_listener_tx_frame(packed, packed_bits);
-        /* Keep the 9-bit receive mode once Crypto1 started; otherwise make
-         * sure the next frame is framed as a plain 8-bit one. */
-        if(!listener_crypto_rx) st25r_set_iso14443a_mode(0x00);
+        /* The no_tx_par write above also cleared no_rx_par. Once Crypto1 is
+         * running, restore the raw 9-bit receive path - without it the
+         * encrypted READ that follows the authentication is framed as 8-bit
+         * data, loses a byte and the reader gives up (that was the "slow /
+         * never reads blocks" symptom). */
+        st25r_set_iso14443a_mode(
+            listener_crypto_rx ? ST25R_ISO14443A_no_rx_par : 0x00);
         return error;
     }
 
