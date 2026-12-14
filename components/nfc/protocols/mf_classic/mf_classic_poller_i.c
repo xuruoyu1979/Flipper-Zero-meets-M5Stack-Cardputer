@@ -211,6 +211,33 @@ MfClassicError mf_classic_poller_auth_common(
         crypto1_word(instance->crypto, 0, 0);
         instance->auth_state = MfClassicAuthStatePassed;
 
+        {
+            /* Log a real Crypto1 trace: this authentication was accepted by a
+             * physical card, so (key, Nt, Nr, {Nr_enc,Ar_enc}, At_enc) is a
+             * ground-truth vector for validating the card-side implementation
+             * offline. */
+            const uint8_t* enc = bit_buffer_get_data(instance->tx_encrypted_buffer);
+            const uint8_t* at_enc = bit_buffer_get_data(instance->rx_encrypted_buffer);
+            uint32_t nt_num = bit_lib_bytes_to_num_be(nt.data, sizeof(MfClassicNt));
+            uint32_t ar_num = crypto1_prng_successor(nt_num, 64);
+            FURI_LOG_I(
+                TAG,
+                "AUTHVEC key=%02X%02X%02X%02X%02X%02X nt=%02X%02X%02X%02X "
+                "nr=%02X%02X%02X%02X ar=%02X%02X%02X%02X "
+                "nre=%02X%02X%02X%02X are=%02X%02X%02X%02X "
+                "ate=%02X%02X%02X%02X cuid=%08lX",
+                key->data[0], key->data[1], key->data[2],
+                key->data[3], key->data[4], key->data[5],
+                nt.data[0], nt.data[1], nt.data[2], nt.data[3],
+                nr.data[0], nr.data[1], nr.data[2], nr.data[3],
+                (uint8_t)(ar_num >> 24), (uint8_t)(ar_num >> 16),
+                (uint8_t)(ar_num >> 8), (uint8_t)ar_num,
+                enc[0], enc[1], enc[2], enc[3],
+                enc[4], enc[5], enc[6], enc[7],
+                at_enc[0], at_enc[1], at_enc[2], at_enc[3],
+                (unsigned long)cuid);
+        }
+
         if(data) {
             data->nr = nr;
             const uint8_t* nr_ar = bit_buffer_get_data(instance->tx_encrypted_buffer);
