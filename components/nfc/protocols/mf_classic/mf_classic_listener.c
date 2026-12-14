@@ -68,13 +68,10 @@ static MfClassicListenerCommand mf_classic_listener_auth_first_part_handler(
         MfClassicSectorTrailer* sec_tr =
             mf_classic_get_sector_trailer_by_sector(instance->data, sector_num);
         MfClassicKey* key = (key_type == MfClassicKeyTypeA) ? &sec_tr->key_a : &sec_tr->key_b;
+        /* Use the key stored in the dump. Do NOT substitute a default key:
+         * the authentication must fail exactly when the reader's key does not
+         * match the card's, otherwise every reader appears to be wrong. */
         uint64_t key_num = bit_lib_bytes_to_num_be(key->data, sizeof(MfClassicKey));
-        if(key_num == 0) {
-            /* TEMP diagnostic: the dump carries no key for this sector, so the
-             * reader can never authenticate against it. Fall back to the
-             * transport key to prove the Crypto1 implementation itself. */
-            key_num = 0xFFFFFFFFFFFFULL;
-        }
         uint32_t cuid = iso14443_3a_get_cuid(instance->data->iso14443_3a_data);
 
         instance->auth_context.key_type = key_type;
@@ -212,7 +209,8 @@ static MfClassicListenerCommand
 
                 uint64_t key_num =
                     bit_lib_bytes_to_num_be(key, sizeof(MfClassicKey));
-                if(key_num == 0) key_num = 0xFFFFFFFFFFFFULL; /* same fallback as above */
+                /* Use the stored key here too - the hypothesis table must
+                 * match what the card is actually configured with. */
 
                 uint32_t exp_ar = crypto1_prng_successor(nt_num, 64);
                 uint32_t cuid_v = iso14443_3a_get_cuid(instance->data->iso14443_3a_data);
