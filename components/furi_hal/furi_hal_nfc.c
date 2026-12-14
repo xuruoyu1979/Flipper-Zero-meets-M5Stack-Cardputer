@@ -208,6 +208,9 @@ static uint8_t listener_last_tx_len = 0;
 static int64_t listener_rx_us = 0;
 static int64_t listener_txcmd_us = 0;
 static int64_t listener_tx_us = 0;
+/* Latency of the last actual answer: RXE -> TX command issued. Kept across
+ * frames so a multi-frame session still reports the value that matters. */
+static uint32_t listener_last_dc_us = 0;
 
 /* Set once the passive target has sent its first Crypto1 frame: from then on
  * the reader's frames carry an encrypted parity bit, so the chip must hand us
@@ -1888,6 +1891,7 @@ static void st25r_listener_enter(void) {
     listener_tx_count = 0;
     listener_last_rx_len = 0;
     listener_last_tx_len = 0;
+    listener_last_dc_us = 0;
     st25r_cmd(0xC1);                              /* SET_DEFAULT */
     furi_delay_ms(5);
     st25r_write_reg(ST25R_REG_IO_CONF2, 0x80);    /* 3.3 V supply */
@@ -2018,10 +2022,7 @@ static void st25r_listener_trace_dump(const char* why) {
         (unsigned long)((listener_rx_us && listener_tx_us && listener_tx_us > listener_rx_us) ?
                             (listener_tx_us - listener_rx_us) :
                             0),
-        (unsigned long)((listener_rx_us && listener_txcmd_us &&
-                         listener_txcmd_us > listener_rx_us) ?
-                            (listener_txcmd_us - listener_rx_us) :
-                            0),
+        (unsigned long)listener_last_dc_us,
         listener_last_rx_len > 0 ? listener_last_rx[0] : 0,
         listener_last_rx_len > 1 ? listener_last_rx[1] : 0,
         listener_last_rx_len > 2 ? listener_last_rx[2] : 0,
@@ -2830,6 +2831,9 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
         }
         st25r_cmd(ST25R_CMD_TX_NO_CRC);
         listener_txcmd_us = esp_timer_get_time();
+        if(listener_rx_us && listener_txcmd_us > listener_rx_us) {
+            listener_last_dc_us = (uint32_t)(listener_txcmd_us - listener_rx_us);
+        }
         for(int i = 0; i < 20; i++) {
             if(st25r_irq_read() & ST25R_IRQ_TXE) {
                 listener_tx_us = esp_timer_get_time();
