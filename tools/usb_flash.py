@@ -27,6 +27,10 @@ DEFAULT_BIN = os.path.join(
     "furi_esp32.bin",
 )
 APP_ADDR = "0x170000"
+# Size of the "flippe" partition on the device (see the partition table at
+# 0x8000). An image that overflows it is still written, but the bootloader then
+# refuses to start it and the Launcher reboots forever - so refuse here.
+APP_SLOT_SIZE = 0x340000
 
 
 def find_port():
@@ -69,7 +73,20 @@ def main():
     if not os.path.exists(args.image):
         sys.exit(f"image not found: {args.image}")
 
-    print(f"port {port}, image {args.image} ({os.path.getsize(args.image)} bytes)", flush=True)
+    size = os.path.getsize(args.image)
+    if size > APP_SLOT_SIZE:
+        sys.exit(
+            f"image is {size} bytes but the flippe partition is only "
+            f"{APP_SLOT_SIZE} bytes (over by {size - APP_SLOT_SIZE}). "
+            "Shrink the build (remove diagnostics) - writing it would make the "
+            "device reboot into the Launcher forever."
+        )
+
+    print(
+        f"port {port}, image {args.image} ({size} bytes, "
+        f"{APP_SLOT_SIZE - size} bytes of slot left)",
+        flush=True,
+    )
     rc = esptool(port, "usb_reset", after, ["write_flash", APP_ADDR, args.image])
     if rc == 0:
         print("done", flush=True)

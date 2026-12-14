@@ -130,50 +130,6 @@ static MfClassicListenerCommand
     return command;
 }
 
-/* The poller's proven convention: advance the LFSR with a zero input and XOR
- * the produced keystream with the ciphertext. It reads real cards correctly,
- * so evaluate it here as well - for the card side the roles are simply
- * mirrored. */
-static uint32_t mf_classic_auth2_try_zero(uint64_t key, uint32_t prime_in, const uint8_t* ct) {
-    Crypto1 c;
-    crypto1_init(&c, key);
-    crypto1_word(&c, prime_in, 0);
-
-    uint8_t dec[8];
-    for(size_t i = 0; i < 8; i++) {
-        dec[i] = crypto1_byte(&c, 0, 0) ^ ct[i];
-    }
-    return ((uint32_t)dec[4] << 24) | ((uint32_t)dec[5] << 16) | ((uint32_t)dec[6] << 8) |
-           dec[7];
-}
-
-/* Diagnostic: evaluate the four plausible card-side Crypto1 conventions and
- * report which one reproduces the reader's Ar. Used only after a failure, so
- * the cost is irrelevant. */
-static uint32_t mf_classic_auth2_try(
-    uint64_t key,
-    uint32_t prime_in,
-    const uint8_t* ct,
-    const uint8_t* par,
-    bool parity_step,
-    bool parity_first) {
-    Crypto1 c;
-    crypto1_init(&c, key);
-    crypto1_word(&c, prime_in, 0);
-
-    uint8_t dec[8] = {0};
-    for(size_t i = 0; i < 8; i++) {
-        bool pbit = ((par[i >> 3] >> (i & 7)) & 1) != 0;
-        if(parity_step && parity_first) crypto1_bit(&c, pbit, 1);
-        for(size_t j = 0; j < 8; j++) {
-            dec[i] |= (uint8_t)(crypto1_bit(&c, (ct[i] >> j) & 1, 1) << j);
-        }
-        if(parity_step && !parity_first) crypto1_bit(&c, pbit, 1);
-    }
-    return ((uint32_t)dec[4] << 24) | ((uint32_t)dec[5] << 16) | ((uint32_t)dec[6] << 8) |
-           dec[7];
-}
-
 static MfClassicListenerCommand
     mf_classic_listener_auth_second_part_handler(MfClassicListener* instance, BitBuffer* buff) {
     MfClassicListenerCommand command = MfClassicListenerCommandSilent;
@@ -209,86 +165,8 @@ static MfClassicListenerCommand
             bit_lib_bytes_to_num_be(instance->auth_context.nt.data, sizeof(MfClassicNt));
 
         if(ar_num != crypto1_prng_successor(nt_num, 64)) {
-            /* Authentication failed, so the timing window is already gone -
-             * logging here costs nothing. Keep it short and rate limited. */
-            {
-                {
-                const uint8_t* ct = bit_buffer_get_data(buff);
-                const uint8_t* pt = bit_buffer_get_data(instance->rx_plain_buffer);
-                const uint8_t* par = bit_buffer_get_parity(buff);
-
-                uint8_t sector_num = mf_classic_get_sector_by_block(instance->auth_context.block_num);
-                MfClassicSectorTrailer* tr =
-                    mf_classic_get_sector_trailer_by_sector(instance->data, sector_num);
-                const uint8_t* key = (instance->auth_context.key_type == MfClassicKeyTypeA) ?
-                                         tr->key_a.data :
-                                         tr->key_b.data;
-
-                uint64_t key_num =
-                    bit_lib_bytes_to_num_be(key, sizeof(MfClassicKey));
-                /* Use the stored key here too - the hypothesis table must
-                 * match what the card is actually configured with. */
-
-                uint32_t exp_ar = crypto1_prng_successor(nt_num, 64);
-                uint32_t cuid_v = iso14443_3a_get_cuid(instance->data->iso14443_3a_data);
-                /* Bit order in the answer string: [prime nt^cuid | nt]
-                 * x [parity stepped | not stepped] x [parity last | first] */
-                uint32_t ar_nt = mf_classic_auth2_try(key_num, nt_num ^ cuid_v, ct, par, true, false);
-                uint32_t ar_ntf = mf_classic_auth2_try(key_num, nt_num ^ cuid_v, ct, par, true, true);
-                uint32_t ar_p = mf_classic_auth2_try(key_num, nt_num, ct, par, true, false);
-                uint32_t ar_pf = mf_classic_auth2_try(key_num, nt_num, ct, par, true, true);
-                uint32_t ar_n = mf_classic_auth2_try(key_num, nt_num ^ cuid_v, ct, par, false, false);
-                uint32_t ar_np = mf_classic_auth2_try(key_num, nt_num, ct, par, false, false);
-
-                /* Brute-force oracle: which (key, convention) reproduces the
-                 * reader's Ar? Ar is derived from Nt alone, so a match names
-                 * both the key the reader used and the correct cipher
-                 * convention. */
-                static const uint64_t probe_keys[] = {
-                    0xFFFFFFFFFFFFULL,
-                    0xA0A1A2A3A4A5ULL,
-                    0xD3F7D3F7D3F7ULL,
-                    0x000000000000ULL,
-                };
-                int match = -1;
-                for(size_t ki = 0; ki < COUNT_OF(probe_keys) && match < 0; ki++) {
-                    for(int vi = 0; vi < 6 && match < 0; vi++) {
-                        uint32_t prime = (vi == 2 || vi == 3 || vi == 5) ? nt_num : (nt_num ^ cuid_v);
-                        bool step = (vi < 4);
-                        bool first = (vi == 1 || vi == 3);
-                        uint32_t ar = mf_classic_auth2_try(probe_keys[ki], prime, ct, par, step, first);
-                        if(ar == exp_ar) match = (int)(ki * 10 + (size_t)vi);
-                    }
-                    for(int vi = 6; vi < 8 && match < 0; vi++) {
-                        uint32_t prime = (vi == 7) ? nt_num : (nt_num ^ cuid_v);
-                        if(mf_classic_auth2_try_zero(probe_keys[ki], prime, ct) == exp_ar) {
-                            match = (int)(ki * 10 + (size_t)vi);
-                        }
-                    }
-                }
-
-                FURI_LOG_I(
-                    TAG,
-                    "AUTH2 miss ct=%02X%02X%02X%02X%02X%02X%02X%02X "
-                    "pt=%02X%02X%02X%02X%02X%02X%02X%02X "
-                    "ar=%08lX exp=%08lX k=%08lX%04lX nt=%08lX cuid=%08lX match=%d H=%d%d%d%d%d%d",
-                    ct[0], ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], ct[7],
-                    pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7],
-                    (unsigned long)ar_num,
-                    (unsigned long)exp_ar,
-                    (unsigned long)(key_num >> 32),
-                    (unsigned long)(key_num & 0xFFFFFFFFULL),
-                    (unsigned long)nt_num,
-                    (unsigned long)iso14443_3a_get_cuid(instance->data->iso14443_3a_data),
-                    match,
-                    (int)(ar_nt == exp_ar),
-                    (int)(ar_ntf == exp_ar),
-                    (int)(ar_p == exp_ar),
-                    (int)(ar_pf == exp_ar),
-                    (int)(ar_n == exp_ar),
-                    (int)(ar_np == exp_ar));
-                }
-            }
+            /* Wrong key or incompatible cipher: stop quietly. The trace is
+             * logged on the reader side (AUTHVEC) instead. */
             command = MfClassicListenerCommandSleep;
             break;
         }
