@@ -206,6 +206,7 @@ static uint8_t listener_last_tx_len = 0;
  * answer actually go out? The emulated card must start answering within the
  * ISO14443-A FDT (86.4 us). */
 static int64_t listener_rx_us = 0;
+static int64_t listener_txcmd_us = 0;
 static int64_t listener_tx_us = 0;
 
 /* Set once the passive target has sent its first Crypto1 frame: from then on
@@ -2007,7 +2008,7 @@ static void st25r_listener_trace_dump(const char* why) {
     if(listener_rx_count == 0 && listener_tx_count == 0) return;
     FURI_LOG_I(
         TAG,
-        "LE %s rx=%u auth=%u tx=%u rxn=%u txn=%u dt=%ldus rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
+        "LE %s rx=%u auth=%u tx=%u rxn=%u txn=%u dt=%ldus dc=%ldus rx0=%02X%02X%02X%02X tx0=%02X%02X%02X%02X",
         why,
         (unsigned)listener_rx_count,
         (unsigned)listener_auth_count,
@@ -2016,6 +2017,10 @@ static void st25r_listener_trace_dump(const char* why) {
         (unsigned)listener_last_tx_len,
         (unsigned long)((listener_rx_us && listener_tx_us && listener_tx_us > listener_rx_us) ?
                             (listener_tx_us - listener_rx_us) :
+                            0),
+        (unsigned long)((listener_rx_us && listener_txcmd_us &&
+                         listener_txcmd_us > listener_rx_us) ?
+                            (listener_txcmd_us - listener_rx_us) :
                             0),
         listener_last_rx_len > 0 ? listener_last_rx[0] : 0,
         listener_last_rx_len > 1 ? listener_last_rx[1] : 0,
@@ -2824,6 +2829,7 @@ static FuriHalNfcError st25r_listener_tx_frame(const uint8_t* tx_data, size_t tx
             return FuriHalNfcErrorCommunication;
         }
         st25r_cmd(ST25R_CMD_TX_NO_CRC);
+        listener_txcmd_us = esp_timer_get_time();
         for(int i = 0; i < 20; i++) {
             if(st25r_irq_read() & ST25R_IRQ_TXE) {
                 listener_tx_us = esp_timer_get_time();
